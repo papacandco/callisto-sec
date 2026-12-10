@@ -335,16 +335,21 @@ func TestDisabledRejectsEverything(t *testing.T) {
 
 func TestRateLimit(t *testing.T) {
 	s := signer{t, testKey(t)}
-	var batch []client.Claimed
+	var claims [][]client.Claimed
 	for i := 0; i < 61; i++ {
 		ip := netip.AddrFrom4([4]byte{203, 0, 113, byte(10 + i)})
-		batch = append(batch, s.block(ip, 3600))
+		if i%MaxPerClaim == 0 {
+			claims = append(claims, nil)
+		}
+		claims[len(claims)-1] = append(claims[len(claims)-1], s.block(ip, 3600))
 	}
-	api := &fakeAPI{claims: [][]client.Claimed{batch}}
+	api := &fakeAPI{claims: claims}
 	fw := newFW()
 	a, clk := newAgent(t, api, fw)
-	if err := a.cycle(context.Background()); err != nil {
-		t.Fatal(err)
+	for range claims {
+		if err := a.cycle(context.Background()); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if len(fw.blocks) != 60 {
 		t.Fatalf("applied %d", len(fw.blocks))
@@ -502,6 +507,112 @@ func TestBadSignatureAndExpiredAreRefused(t *testing.T) {
 	}
 	if len(fw.blocks) != 0 || api.results[0].output != "rejected:signature" || api.results[1].output != "rejected:expired" {
 		t.Fatalf("blocks %v results %+v", fw.blocks, api.results)
+	}
+}
+
+// TestUnverifiedCommandIsNotJournaled: junk delivered under the id of a
+// real pending command must not pre-empt it. The junk is refused, and the
+// real command, delivered later under the same id, is applied.
+func TestUnverifiedCommandIsNotJournaled(t *testing.T) {
+	s := signer{t, testKey(t)}
+	real := s.block(target, 3600)
+	junk := real
+	junk.Signature = s.block(netip.MustParseAddr("203.0.113.8"), 3600).Signature
+	junk.ClaimToken = uuid.New()
+	api := &fakeAPI{claims: [][]client.Claimed{{junk}, {real}}}
+	fw := newFW()
+	a, _ := newAgent(t, api, fw)
+	if err := a.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if api.results[0].output != "rejected:signature" {
+		t.Fatalf("junk: %+v", api.results[0])
+	}
+	if _, ok := loadState(t, a).Seen[real.ID]; ok {
+		t.Fatal("an unverified command was journaled")
+	}
+	if err := a.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if api.results[1].output != "applied" || len(fw.blocks) != 1 {
+		t.Fatalf("real command pre-empted: %+v %v", api.results[1], fw.blocks)
+	}
+}
+
+// TestSignedCommandUnderAnotherIDIsNotJournaled: a valid command Y replayed
+// under the id of a pending X is refused and does not take X's place.
+func TestSignedCommandUnderAnotherIDIsNotJournaled(t *testing.T) {
+	s := signer{t, testKey(t)}
+	x := s.block(target, 3600)
+	y := s.block(netip.MustParseAddr("203.0.113.8"), 3600)
+	y.ID = x.ID
+	api := &fakeAPI{claims: [][]client.Claimed{{y}, {x}}}
+	fw := newFW()
+	a, _ := newAgent(t, api, fw)
+	for i := 0; i < 2; i++ {
+		if err := a.cycle(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if api.results[0].output != "rejected:payload" || api.results[1].output != "applied" {
+		t.Fatalf("results %+v", api.results)
+	}
+	if len(fw.blocks) != 1 || fw.blocks[0] != target {
+		t.Fatalf("blocks %v", fw.blocks)
+	}
+}
+
+func TestClaimIsCappedAtTheGatewayMaximum(t *testing.T) {
+	if MaxPerClaim > 50 || MaxPerClaim < 1 {
+		t.Fatalf("MaxPerClaim %d", MaxPerClaim)
+	}
+	s := signer{t, testKey(t)}
+	var batch []client.Claimed
+	for i := 0; i < 3*MaxPerClaim; i++ {
+		batch = append(batch, s.block(netip.AddrFrom4([4]byte{203, 0, 113, byte(10 + i)}), 3600))
+	}
+	api := &fakeAPI{claims: [][]client.Claimed{batch}}
+	fw := newFW()
+	a, _ := newAgent(t, api, fw)
+	if err := a.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(api.results) != MaxPerClaim || len(fw.blocks) != MaxPerClaim {
+		t.Fatalf("processed %d results, %d blocks", len(api.results), len(fw.blocks))
+	}
+	for i, r := range api.results {
+		if r.id != batch[i].ID {
+			t.Fatalf("result %d is for %v, want the claim order", i, r.id)
+		}
+	}
+}
+
+// TestStateWrittenOncePerClaim: one write for the decisions of the claim,
+// one for the results confirmed by the gateway, whatever the claim size.
+func TestStateWrittenOncePerClaim(t *testing.T) {
+	s := signer{t, testKey(t)}
+	var batch []client.Claimed
+	for i := 0; i < MaxPerClaim; i++ {
+		batch = append(batch, s.block(netip.AddrFrom4([4]byte{203, 0, 113, byte(10 + i)}), 3600))
+	}
+	forged := s.block(netip.MustParseAddr("203.0.113.200"), 3600)
+	forged.Signature = batch[0].Signature
+	api := &fakeAPI{claims: [][]client.Claimed{batch, {forged}}}
+	fw := newFW()
+	a, _ := newAgent(t, api, fw)
+	before := a.saves
+	if err := a.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n := a.saves - before; n > 2 {
+		t.Fatalf("%d state writes for one claim", n)
+	}
+	before = a.saves
+	if err := a.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n := a.saves - before; n != 0 {
+		t.Fatalf("an unverified command caused %d state writes", n)
 	}
 }
 

@@ -37,6 +37,13 @@ const (
 	DefaultErrorPause = 10 * time.Second
 )
 
+// MaxPerClaim is the most commands handled from one claim: the gateway's
+// own maximum (LIMIT 10 in callisto-logs' claim query), and never more than
+// 50. A response carrying more is misbehaving: the excess is ignored (not
+// decided, not reported; secd redelivers it after the lease) and counted in
+// the log.
+const MaxPerClaim = 10
+
 // Result exit codes.
 const (
 	ExitApplied  = 0
@@ -81,6 +88,7 @@ type Agent struct {
 	st                                    state.State
 	recent                                []time.Time
 	lastTable, lastReconcile, lastResolve time.Time
+	saves                                 int // state writes, for the tests
 }
 
 func (a *Agent) defaults() {
@@ -192,12 +200,14 @@ func (a *Agent) cycle(ctx context.Context) error {
 		}
 		return err
 	}
+	if len(cmds) > MaxPerClaim {
+		a.Logger.Warn("claim carried more commands than the gateway may send; the excess is ignored",
+			"error_class", "claim_overflow", "ignored", len(cmds)-MaxPerClaim)
+		cmds = cmds[:MaxPerClaim]
+	}
 	if len(cmds) > 0 {
-		env := denylist.Snapshot(a.Sources)
-		for _, c := range cmds {
-			if err := a.process(ctx, c, env); err != nil {
-				return err
-			}
+		if err := a.processClaim(ctx, cmds); err != nil {
+			return err
 		}
 	}
 	before := len(a.st.Blocks) + len(a.st.Seen)
@@ -208,31 +218,54 @@ func (a *Agent) cycle(ctx context.Context) error {
 	return nil
 }
 
-// process handles one claimed command: a redelivered one reports its
-// stored outcome; a new one is decided, persisted, then reported.
-func (a *Agent) process(ctx context.Context, c client.Claimed, env denylist.Env) error {
-	outcome, seen := a.st.Seen[c.ID]
-	if !seen {
-		outcome = a.decide(c, env)
-		a.st.Seen[c.ID] = outcome
-		if err := a.save(); err != nil {
-			// Never report what is not persisted; the redelivery reports it.
-			return nil
+// processClaim handles the commands of one claim. A redelivered command
+// reports its stored outcome. A new one is decided; its outcome enters the
+// replay journal (Seen) only when its signature verified and its command_id
+// is the claimed id, so junk delivered under the id of a real pending
+// command cannot pre-empt it: an unverified command is refused again each
+// time it comes. The journal is written once for the whole claim (one
+// fsync batch), before any result of a journaled command is reported, then
+// once more if the gateway confirmed blocks.
+func (a *Agent) processClaim(ctx context.Context, cmds []client.Claimed) error {
+	env := denylist.Snapshot(a.Sources)
+	outcomes := make([]state.Seen, len(cmds))
+	journaled := false
+	for i, c := range cmds {
+		if o, seen := a.st.Seen[c.ID]; seen {
+			outcomes[i] = o
+			continue
 		}
-		a.Logger.Info("command", "command_id", c.ID.String(), "status", outcome.Status, "output", outcome.Output)
+		o, verified := a.decide(c, env)
+		outcomes[i] = o
+		if verified {
+			a.st.Seen[c.ID] = o
+			journaled = true
+		}
+		a.Logger.Info("command", "command_id", c.ID.String(), "status", o.Status, "output", o.Output, "verified", verified)
 	}
-	err := a.API.Result(ctx, c.ID, c.ClaimToken, outcome.Status, outcome.ExitCode, outcome.Output)
-	switch {
-	case err == nil:
-		if b, ok := a.st.Blocks[c.ID]; ok && !b.Reported {
-			b.Reported = true
-			a.st.Blocks[c.ID] = b
-			_ = a.save()
+	persisted := !journaled || a.save() == nil
+	confirmed := false
+	for i, c := range cmds {
+		if _, inJournal := a.st.Seen[c.ID]; inJournal && !persisted {
+			continue // never report what is not persisted; the redelivery reports it
 		}
-	case errors.Is(err, client.ErrRevoked):
-		return a.purge()
-	default:
-		a.Logger.Warn("result not delivered; it will be reported again on redelivery", "command_id", c.ID.String(), "error_class", errClass(err))
+		o := outcomes[i]
+		err := a.API.Result(ctx, c.ID, c.ClaimToken, o.Status, o.ExitCode, o.Output)
+		switch {
+		case err == nil:
+			if b, ok := a.st.Blocks[c.ID]; ok && !b.Reported {
+				b.Reported = true
+				a.st.Blocks[c.ID] = b
+				confirmed = true
+			}
+		case errors.Is(err, client.ErrRevoked):
+			return a.purge()
+		default:
+			a.Logger.Warn("result not delivered; it will be reported again on redelivery", "command_id", c.ID.String(), "error_class", errClass(err))
+		}
+	}
+	if confirmed {
+		_ = a.save()
 	}
 	return nil
 }
@@ -242,21 +275,34 @@ func failed(output string, code int, until time.Time) state.Seen {
 }
 
 // decide applies the rules in order: disabled, signature and bounds,
-// command id, organization, deny list, limits, then nftables.
-func (a *Agent) decide(c client.Claimed, env denylist.Env) state.Seen {
+// command id, organization, deny list, limits, then nftables. verified
+// reports whether the command is authentic and addressed under its own id,
+// the condition for entering the replay journal.
+func (a *Agent) decide(c client.Claimed, env denylist.Env) (outcome state.Seen, verified bool) {
 	now := a.Now()
 	provisional := now.Add(verify.CommandLifetime)
-	if a.disabled() {
-		return failed(OutDisabled, ExitRejected, provisional)
-	}
 	cmd, refusal := verify.Verify(c.Payload, c.Signature, c.SigningKeyID, a.HostID, now)
+	verified = refusal == "" && cmd.CommandID == c.ID
+	if a.disabled() {
+		until := provisional
+		if verified {
+			until = cmd.ExpiresAt
+		}
+		return failed(OutDisabled, ExitRejected, until), verified
+	}
 	if refusal != "" {
-		return failed(string(refusal), ExitRejected, provisional)
+		return failed(string(refusal), ExitRejected, provisional), false
 	}
-	until := cmd.ExpiresAt
 	if cmd.CommandID != c.ID {
-		return failed(string(verify.RefusedPayload), ExitRejected, until)
+		return failed(string(verify.RefusedPayload), ExitRejected, provisional), false
 	}
+	return a.apply(c, cmd, env, now), true
+}
+
+// apply decides a verified command: organization, deny list, limits, then
+// nftables.
+func (a *Agent) apply(c client.Claimed, cmd verify.Command, env denylist.Env, now time.Time) state.Seen {
+	until := cmd.ExpiresAt
 	switch {
 	case a.st.OrganizationID == uuid.Nil:
 		// The enroll response does not carry the organization: the first
@@ -500,6 +546,7 @@ func (a *Agent) disabled() bool {
 }
 
 func (a *Agent) save() error {
+	a.saves++
 	if err := a.st.Save(a.StatePath); err != nil {
 		a.Logger.Error("state file write failed", "error_class", "state_write")
 		return err
