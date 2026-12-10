@@ -1,0 +1,530 @@
+// Package agent is the callisto-sec loop: long-poll secd, verify each
+// signed command, refuse what the local deny list or the limits forbid,
+// apply the rest to table inet callisto_sec, persist, then report.
+//
+// The server can only remove blocks through reconciliation; it adds one
+// only through a signed command. A 401 never purges anything; only a 410
+// {"error":"revoked"} does.
+package agent
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"log/slog"
+	"net"
+	"net/netip"
+	"net/url"
+	"os"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/papacandco/callisto-sec/internal/client"
+	"github.com/papacandco/callisto-sec/internal/config"
+	"github.com/papacandco/callisto-sec/internal/denylist"
+	"github.com/papacandco/callisto-sec/internal/nft"
+	"github.com/papacandco/callisto-sec/internal/state"
+	"github.com/papacandco/callisto-sec/internal/verify"
+)
+
+// Cycle periods.
+const (
+	TableEvery        = 30 * time.Second
+	ReconcileEvery    = 15 * time.Minute
+	ResolveEvery      = time.Hour
+	DefaultErrorPause = 10 * time.Second
+)
+
+// Result exit codes.
+const (
+	ExitApplied  = 0
+	ExitRejected = 1
+	ExitError    = 2
+)
+
+// Outputs that are not verify refusals.
+const (
+	OutApplied           = "applied"
+	OutNoop              = "noop"
+	OutDisabled          = "rejected:disabled"
+	OutLimit             = "rejected:limit"
+	OutWrongOrganization = "rejected:wrong_organization"
+	OutDenylistPrefix    = "rejected:denylist:"
+	OutNftError          = "error:nft"
+)
+
+// ErrExitRevoked: the host was revoked; main exits with 78 so systemd does
+// not restart it.
+var ErrExitRevoked = errors.New("agent: host revoked, local state purged")
+
+// Agent is one running agent.
+type Agent struct {
+	API                                     client.API
+	FW                                      nft.Firewall
+	StatePath, CredentialPath, DisabledPath string
+	Cfg                                     config.Config
+	HostID                                  uuid.UUID
+	Now                                     func() time.Time
+	Logger                                  *slog.Logger
+	Sources                                 denylist.Sources
+	// Resolve returns the current addresses of the endpoint; nil uses DNS.
+	Resolve func(ctx context.Context) ([]netip.Addr, error)
+	// ErrorPause is the wait after a failed claim; 0 means DefaultErrorPause.
+	ErrorPause time.Duration
+
+	st                                    state.State
+	recent                                []time.Time
+	lastTable, lastReconcile, lastResolve time.Time
+}
+
+func (a *Agent) defaults() {
+	if a.Now == nil {
+		a.Now = time.Now
+	}
+	if a.Logger == nil {
+		a.Logger = slog.Default()
+	}
+	if a.ErrorPause == 0 {
+		a.ErrorPause = DefaultErrorPause
+	}
+	if a.Resolve == nil {
+		a.Resolve = a.resolveDNS
+	}
+	if a.Sources.Nft == nil && a.FW != nil {
+		a.Sources.Nft = a.FW
+	}
+}
+
+// Run starts the agent and loops until ctx ends (nil) or the host is
+// revoked (ErrExitRevoked).
+func (a *Agent) Run(ctx context.Context) error {
+	a.defaults()
+	if err := a.start(ctx); err != nil {
+		return err
+	}
+	for ctx.Err() == nil {
+		err := a.cycle(ctx)
+		if errors.Is(err, ErrExitRevoked) {
+			return err
+		}
+		if err != nil && ctx.Err() == nil {
+			t := time.NewTimer(a.ErrorPause)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+			case <-t.C:
+			}
+		}
+	}
+	return nil
+}
+
+// start loads the state, resolves the endpoint, rebuilds the table and
+// reconciles once.
+func (a *Agent) start(ctx context.Context) error {
+	a.defaults()
+	st, err := state.Load(a.StatePath)
+	if err != nil {
+		a.Logger.Warn("state file unreadable, starting from an empty state", "error_class", "state_corrupt")
+	}
+	if st.HostID != a.HostID {
+		if st.HostID != uuid.Nil {
+			a.Logger.Warn("state file belongs to another host identity, starting from an empty state")
+		}
+		st = state.New(a.HostID)
+	}
+	a.st = st
+	now := a.Now()
+	a.resolve(ctx)
+	a.lastResolve = now
+	if err := a.reconcile(ctx); err != nil {
+		return err
+	}
+	a.lastReconcile, a.lastTable = now, now
+	return nil
+}
+
+// cycle runs the periodic duties that are due, then one claim.
+func (a *Agent) cycle(ctx context.Context) error {
+	now := a.Now()
+	if now.Sub(a.lastResolve) >= ResolveEvery {
+		a.resolve(ctx)
+		a.lastResolve = now
+	}
+	if now.Sub(a.lastReconcile) >= ReconcileEvery {
+		if err := a.reconcile(ctx); err != nil {
+			return err
+		}
+		a.lastReconcile, a.lastTable = now, now
+	} else if now.Sub(a.lastTable) >= TableEvery {
+		a.checkTable(false)
+		a.lastTable = now
+	}
+
+	agentState := "active"
+	if a.disabled() {
+		agentState = "disabled"
+	}
+	cmds, err := a.API.Claim(ctx, agentState)
+	switch {
+	case errors.Is(err, client.ErrRevoked):
+		return a.purge()
+	case errors.Is(err, client.ErrUnauthorized):
+		a.Logger.Warn("gateway refused the host credential; keeping every block in place", "error_class", "unauthorized")
+		return err
+	case err != nil:
+		if ctx.Err() == nil {
+			a.Logger.Warn("gateway unreachable", "error_class", "unavailable")
+		}
+		return err
+	}
+	if len(cmds) > 0 {
+		env := denylist.Snapshot(a.Sources)
+		for _, c := range cmds {
+			if err := a.process(ctx, c, env); err != nil {
+				return err
+			}
+		}
+	}
+	before := len(a.st.Blocks) + len(a.st.Seen)
+	a.st.Prune(a.Now())
+	if len(a.st.Blocks)+len(a.st.Seen) != before {
+		_ = a.save()
+	}
+	return nil
+}
+
+// process handles one claimed command: a redelivered one reports its
+// stored outcome; a new one is decided, persisted, then reported.
+func (a *Agent) process(ctx context.Context, c client.Claimed, env denylist.Env) error {
+	outcome, seen := a.st.Seen[c.ID]
+	if !seen {
+		outcome = a.decide(c, env)
+		a.st.Seen[c.ID] = outcome
+		if err := a.save(); err != nil {
+			// Never report what is not persisted; the redelivery reports it.
+			return nil
+		}
+		a.Logger.Info("command", "command_id", c.ID.String(), "status", outcome.Status, "output", outcome.Output)
+	}
+	err := a.API.Result(ctx, c.ID, c.ClaimToken, outcome.Status, outcome.ExitCode, outcome.Output)
+	switch {
+	case err == nil:
+		if b, ok := a.st.Blocks[c.ID]; ok && !b.Reported {
+			b.Reported = true
+			a.st.Blocks[c.ID] = b
+			_ = a.save()
+		}
+	case errors.Is(err, client.ErrRevoked):
+		return a.purge()
+	default:
+		a.Logger.Warn("result not delivered; it will be reported again on redelivery", "command_id", c.ID.String(), "error_class", errClass(err))
+	}
+	return nil
+}
+
+func failed(output string, code int, until time.Time) state.Seen {
+	return state.Seen{Until: until, Status: "failed", ExitCode: code, Output: output}
+}
+
+// decide applies the rules in order: disabled, signature and bounds,
+// command id, organization, deny list, limits, then nftables.
+func (a *Agent) decide(c client.Claimed, env denylist.Env) state.Seen {
+	now := a.Now()
+	provisional := now.Add(verify.CommandLifetime)
+	if a.disabled() {
+		return failed(OutDisabled, ExitRejected, provisional)
+	}
+	cmd, refusal := verify.Verify(c.Payload, c.Signature, c.SigningKeyID, a.HostID, now)
+	if refusal != "" {
+		return failed(string(refusal), ExitRejected, provisional)
+	}
+	until := cmd.ExpiresAt
+	if cmd.CommandID != c.ID {
+		return failed(string(verify.RefusedPayload), ExitRejected, until)
+	}
+	switch {
+	case a.st.OrganizationID == uuid.Nil:
+		// The enroll response does not carry the organization: the first
+		// verified command pins it, every later one must match.
+		a.st.OrganizationID = cmd.OrganizationID
+	case a.st.OrganizationID != cmd.OrganizationID:
+		return failed(OutWrongOrganization, ExitRejected, until)
+	}
+
+	switch cmd.Action {
+	case verify.ActionBlock:
+		if reason, ok := denylist.Check(cmd.IP, env); !ok {
+			return failed(OutDenylistPrefix+reason, ExitRejected, until)
+		}
+		if !a.allowRate(now) || a.activeCount(now, cmd.IP) >= a.Cfg.MaxActive {
+			return failed(OutLimit, ExitRejected, until)
+		}
+		blockUntil := now.Add(time.Duration(cmd.TTLSeconds) * time.Second)
+		effective := blockUntil
+		if u := a.ipUntil(cmd.IP, now); u.After(effective) {
+			effective = u // another live command holds this address longer
+		}
+		if err := a.block(cmd.IP, effective.Sub(now)); err != nil {
+			a.Logger.Error("nftables block failed", "command_id", c.ID.String(), "error_class", "nft")
+			return failed(OutNftError, ExitError, until)
+		}
+		a.st.Blocks[cmd.CommandID] = state.Block{IP: cmd.IP, Until: blockUntil, Payload: c.Payload, Signature: c.Signature, Kid: c.SigningKeyID}
+		return state.Seen{Until: until, Status: "succeeded", ExitCode: ExitApplied, Output: OutApplied}
+	case verify.ActionUnblock:
+		removed, err := a.FW.Unblock(cmd.IP)
+		if err != nil {
+			a.Logger.Error("nftables unblock failed", "command_id", c.ID.String(), "error_class", "nft")
+			return failed(OutNftError, ExitError, until)
+		}
+		for id, b := range a.st.Blocks {
+			if b.IP == cmd.IP {
+				delete(a.st.Blocks, id)
+			}
+		}
+		out := OutNoop
+		if removed {
+			out = OutApplied
+		}
+		return state.Seen{Until: until, Status: "succeeded", ExitCode: ExitApplied, Output: out}
+	}
+	return failed(string(verify.RefusedPayload), ExitRejected, until)
+}
+
+// allowRate admits at most Cfg.MaxPerMinute new block commands per minute.
+func (a *Agent) allowRate(now time.Time) bool {
+	kept := a.recent[:0]
+	for _, t := range a.recent {
+		if now.Sub(t) < time.Minute {
+			kept = append(kept, t)
+		}
+	}
+	a.recent = kept
+	if len(a.recent) >= a.Cfg.MaxPerMinute {
+		return false
+	}
+	a.recent = append(a.recent, now)
+	return true
+}
+
+// activeCount counts the distinct live addresses other than ip.
+func (a *Agent) activeCount(now time.Time, ip netip.Addr) int {
+	ips := map[netip.Addr]bool{}
+	for _, b := range a.st.Blocks {
+		if b.IP != ip && b.Until.After(now) {
+			ips[b.IP] = true
+		}
+	}
+	return len(ips)
+}
+
+// ipUntil is the latest deadline of the live blocks of ip.
+func (a *Agent) ipUntil(ip netip.Addr, now time.Time) time.Time {
+	var u time.Time
+	for _, b := range a.st.Blocks {
+		if b.IP == ip && b.Until.After(now) && b.Until.After(u) {
+			u = b.Until
+		}
+	}
+	return u
+}
+
+func ttlOf(d time.Duration) time.Duration {
+	if r := d % time.Second; r != 0 {
+		d += time.Second - r
+	}
+	if d < time.Second {
+		d = time.Second
+	}
+	return d
+}
+
+// block applies one element, rebuilding the table first if it vanished.
+func (a *Agent) block(ip netip.Addr, d time.Duration) error {
+	err := a.FW.Block(ip, ttlOf(d))
+	if err == nil {
+		return nil
+	}
+	if exists, xerr := a.FW.Exists(); xerr != nil || exists {
+		return err
+	}
+	if err := a.FW.Ensure(); err != nil {
+		return err
+	}
+	a.reapply()
+	return a.FW.Block(ip, ttlOf(d))
+}
+
+// checkTable rebuilds the table from state.json when it is missing (a
+// `flush ruleset` from a distribution's nftables reload); force reapplies
+// every block even when it is present.
+func (a *Agent) checkTable(force bool) {
+	if a.disabled() {
+		return
+	}
+	exists, err := a.FW.Exists()
+	if err != nil {
+		a.Logger.Error("nftables check failed", "error_class", "nft")
+		return
+	}
+	if !exists {
+		if err := a.FW.Ensure(); err != nil {
+			a.Logger.Error("nftables table creation failed", "error_class", "nft")
+			return
+		}
+		if len(a.st.Blocks) > 0 {
+			a.Logger.Warn("table inet callisto_sec was missing, rebuilt from the local state")
+		}
+		a.reapply()
+		return
+	}
+	if force {
+		a.reapply()
+	}
+}
+
+// reapply puts back every live block of the state, each signature checked
+// again and each address checked against the deny list of now.
+func (a *Agent) reapply() {
+	now := a.Now()
+	a.st.Prune(now)
+	env := denylist.Snapshot(a.Sources)
+	changed := false
+	until := map[netip.Addr]time.Time{}
+	for id, b := range a.st.Blocks {
+		cmd, refusal := verify.VerifySignatureOnly(b.Payload, b.Signature, b.Kid, a.HostID)
+		if refusal != "" || cmd.Action != verify.ActionBlock || cmd.IP != b.IP || cmd.CommandID != id ||
+			(a.st.OrganizationID != uuid.Nil && cmd.OrganizationID != a.st.OrganizationID) {
+			a.Logger.Warn("dropping a stored block that no longer verifies", "command_id", id.String())
+			delete(a.st.Blocks, id)
+			changed = true
+			continue
+		}
+		if b.Until.After(until[b.IP]) {
+			until[b.IP] = b.Until
+		}
+	}
+	for ip, u := range until {
+		if _, ok := denylist.Check(ip, env); !ok {
+			// Never keep blocking an address that became vital to the machine.
+			_, _ = a.FW.Unblock(ip)
+			continue
+		}
+		if err := a.FW.Block(ip, ttlOf(u.Sub(now))); err != nil {
+			a.Logger.Error("nftables reapply failed", "error_class", "nft")
+		}
+	}
+	if changed {
+		_ = a.save()
+	}
+}
+
+// reconcile reapplies locally, then removes the reported blocks the server
+// no longer lists. When the server is unreachable or refuses the
+// credential, nothing is removed.
+func (a *Agent) reconcile(ctx context.Context) error {
+	a.checkTable(true)
+	ids, err := a.API.Blocks(ctx)
+	switch {
+	case errors.Is(err, client.ErrRevoked):
+		return a.purge()
+	case errors.Is(err, client.ErrUnauthorized):
+		a.Logger.Warn("gateway refused the host credential; keeping every block in place", "error_class", "unauthorized")
+		return nil
+	case err != nil:
+		a.Logger.Warn("reconciliation skipped, gateway unreachable", "error_class", errClass(err))
+		return nil
+	}
+	active := make(map[uuid.UUID]bool, len(ids))
+	for _, id := range ids {
+		active[id] = true
+	}
+	dropped := map[netip.Addr]bool{}
+	for id, b := range a.st.Blocks {
+		if b.Reported && !active[id] {
+			delete(a.st.Blocks, id)
+			dropped[b.IP] = true
+		}
+	}
+	if len(dropped) == 0 {
+		return nil
+	}
+	for _, b := range a.st.Blocks {
+		delete(dropped, b.IP) // still held by another command
+	}
+	for ip := range dropped {
+		if _, err := a.FW.Unblock(ip); err != nil {
+			a.Logger.Error("nftables unblock failed", "error_class", "nft")
+		}
+	}
+	_ = a.save()
+	return nil
+}
+
+// purge is the end of life on 410 revoked: remove the table, the
+// credential and the state, then stop.
+func (a *Agent) purge() error {
+	a.Logger.Warn("host revoked by Callisto: removing table inet callisto_sec, the credential and the state")
+	if err := a.FW.Delete(); err != nil {
+		a.Logger.Error("nftables delete failed", "error_class", "nft")
+	}
+	for _, p := range []string{a.CredentialPath, a.StatePath} {
+		if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			a.Logger.Error("file removal failed", "path", p)
+		}
+	}
+	a.st = state.New(a.HostID)
+	return ErrExitRevoked
+}
+
+func (a *Agent) disabled() bool {
+	_, err := os.Stat(a.DisabledPath)
+	// Any answer other than "absent" counts as disabled: fail safe.
+	return !errors.Is(err, fs.ErrNotExist)
+}
+
+func (a *Agent) save() error {
+	if err := a.st.Save(a.StatePath); err != nil {
+		a.Logger.Error("state file write failed", "error_class", "state_write")
+		return err
+	}
+	return nil
+}
+
+func (a *Agent) resolve(ctx context.Context) {
+	addrs, err := a.Resolve(ctx)
+	if err != nil {
+		a.Logger.Warn("endpoint resolution failed, keeping the previous addresses", "error_class", "dns")
+		return
+	}
+	out := make([]netip.Addr, 0, len(addrs))
+	for _, ad := range addrs {
+		out = append(out, ad.Unmap().WithZone(""))
+	}
+	a.Sources.Endpoint = out
+}
+
+func (a *Agent) resolveDNS(ctx context.Context) ([]netip.Addr, error) {
+	u, err := url.Parse(a.Cfg.Endpoint)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return net.DefaultResolver.LookupNetIP(ctx, "ip", u.Hostname())
+}
+
+func errClass(err error) string {
+	switch {
+	case errors.Is(err, client.ErrUnauthorized):
+		return "unauthorized"
+	case errors.Is(err, client.ErrConflict):
+		return "conflict"
+	case errors.Is(err, client.ErrUnavailable):
+		return "unavailable"
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return "canceled"
+	}
+	return "other"
+}

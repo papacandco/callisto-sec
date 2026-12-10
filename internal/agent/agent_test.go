@@ -1,0 +1,644 @@
+//go:build devkeys
+
+package agent
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/papacandco/callisto-sec/internal/client"
+	"github.com/papacandco/callisto-sec/internal/config"
+	"github.com/papacandco/callisto-sec/internal/denylist"
+	"github.com/papacandco/callisto-sec/internal/state"
+	"github.com/papacandco/callisto-sec/internal/verify"
+)
+
+var (
+	t0      = time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	hostID  = uuid.MustParse("33333333-3333-4333-8333-333333333333")
+	orgID   = uuid.MustParse("22222222-2222-4222-8222-222222222222")
+	otherOr = uuid.MustParse("66666666-6666-4666-8666-666666666666")
+	target  = netip.MustParseAddr("203.0.113.7")
+)
+
+// testKey is the public test key's private half, read from the shared
+// vectors (seed_hex); it exists to sign commands in tests only.
+func testKey(t *testing.T) ed25519.PrivateKey {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "verify", "testdata", "sign-vectors.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct {
+		SeedHex string `json:"seed_hex"`
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		t.Fatal(err)
+	}
+	seed, err := hex.DecodeString(v.SeedHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ed25519.NewKeyFromSeed(seed)
+}
+
+type signer struct {
+	t   *testing.T
+	key ed25519.PrivateKey
+}
+
+func (s signer) command(id uuid.UUID, org uuid.UUID, action string, ip netip.Addr, ttl int, issued time.Time) client.Claimed {
+	s.t.Helper()
+	cmd := verify.Command{
+		V: 1, Kid: "csk-test-1", Purpose: "command", CommandID: id, OrganizationID: org, HostID: hostID,
+		Action: action, IP: ip, TTLSeconds: ttl, IssuedAt: issued, ExpiresAt: issued.Add(10 * time.Minute),
+	}
+	canonical, err := verify.Canonical(cmd)
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	sig := ed25519.Sign(s.key, append([]byte(verify.SignContext), canonical...))
+	return client.Claimed{ID: id, Payload: canonical, Signature: b64(sig), SigningKeyID: "csk-test-1", ClaimToken: uuid.New()}
+}
+
+func (s signer) block(ip netip.Addr, ttl int) client.Claimed {
+	return s.command(uuid.New(), orgID, verify.ActionBlock, ip, ttl, t0)
+}
+
+type result struct {
+	id, token uuid.UUID
+	status    string
+	code      int
+	output    string
+}
+
+type fakeAPI struct {
+	mu        sync.Mutex
+	claims    [][]client.Claimed
+	claimErr  error
+	results   []result
+	resultErr error
+	blocks    []uuid.UUID
+	blocksErr error
+	claimN    int
+	blocksN   int
+}
+
+func (f *fakeAPI) Claim(_ context.Context, _ string) ([]client.Claimed, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.claimN++
+	if f.claimErr != nil {
+		return nil, f.claimErr
+	}
+	if len(f.claims) == 0 {
+		return nil, nil
+	}
+	c := f.claims[0]
+	f.claims = f.claims[1:]
+	return c, nil
+}
+
+func (f *fakeAPI) Result(_ context.Context, id, tok uuid.UUID, status string, code int, output string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.results = append(f.results, result{id, tok, status, code, output})
+	return f.resultErr
+}
+
+func (f *fakeAPI) Blocks(context.Context) ([]uuid.UUID, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.blocksN++
+	return f.blocks, f.blocksErr
+}
+
+func (f *fakeAPI) Revoke(context.Context) error { return nil }
+
+type fakeFW struct {
+	exists   bool
+	elems    map[netip.Addr]time.Duration
+	blocks   []netip.Addr
+	unblocks []netip.Addr
+	ensures  int
+	deletes  int
+}
+
+func newFW() *fakeFW { return &fakeFW{exists: true, elems: map[netip.Addr]time.Duration{}} }
+
+func (f *fakeFW) Ensure() error         { f.ensures++; f.exists = true; return nil }
+func (f *fakeFW) Exists() (bool, error) { return f.exists, nil }
+func (f *fakeFW) Block(ip netip.Addr, ttl time.Duration) error {
+	if !f.exists {
+		return errors.New("no table")
+	}
+	f.blocks = append(f.blocks, ip)
+	f.elems[ip] = ttl
+	return nil
+}
+func (f *fakeFW) Unblock(ip netip.Addr) (bool, error) {
+	f.unblocks = append(f.unblocks, ip)
+	_, ok := f.elems[ip]
+	delete(f.elems, ip)
+	return ok, nil
+}
+func (f *fakeFW) Delete() error {
+	f.deletes++
+	f.exists = false
+	f.elems = map[netip.Addr]time.Duration{}
+	return nil
+}
+func (f *fakeFW) Management() ([]netip.Prefix, bool, error) { return nil, false, nil }
+
+type clock struct{ now time.Time }
+
+func (c *clock) Now() time.Time { return c.now }
+
+func newAgent(t *testing.T, api *fakeAPI, fw *fakeFW) (*Agent, *clock) {
+	t.Helper()
+	dir := t.TempDir()
+	clk := &clock{now: t0.Add(time.Minute)}
+	a := &Agent{
+		API: api, FW: fw,
+		StatePath:      filepath.Join(dir, "state.json"),
+		CredentialPath: filepath.Join(dir, "credential"),
+		DisabledPath:   filepath.Join(dir, "disabled"),
+		Cfg:            config.Defaults(),
+		HostID:         hostID,
+		Now:            clk.Now,
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Resolve:        func(context.Context) ([]netip.Addr, error) { return nil, nil },
+		ErrorPause:     time.Nanosecond,
+	}
+	if err := os.WriteFile(a.CredentialPath, []byte("csh_x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return a, clk
+}
+
+func loadState(t *testing.T, a *Agent) state.State {
+	t.Helper()
+	s, err := state.Load(a.StatePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestValidBlockIsAppliedAndReported(t *testing.T) {
+	s := signer{t, testKey(t)}
+	c := s.block(target, 86400)
+	api := &fakeAPI{claims: [][]client.Claimed{{c}}}
+	fw := newFW()
+	a, _ := newAgent(t, api, fw)
+	if err := a.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(fw.blocks) != 1 || fw.blocks[0] != target || fw.elems[target] != 86400*time.Second {
+		t.Fatalf("firewall: %v %v", fw.blocks, fw.elems)
+	}
+	st := loadState(t, a)
+	b, ok := st.Blocks[c.ID]
+	if !ok || b.IP != target || !b.Reported || st.OrganizationID != orgID {
+		t.Fatalf("state: %+v", st)
+	}
+	if len(api.results) != 1 || api.results[0] != (result{c.ID, c.ClaimToken, "succeeded", 0, "applied"}) {
+		t.Fatalf("results: %+v", api.results)
+	}
+}
+
+func TestRedeliveredCommandReportsTheStoredOutcome(t *testing.T) {
+	s := signer{t, testKey(t)}
+	c := s.block(target, 86400)
+	again := c
+	again.ClaimToken = uuid.New()
+	api := &fakeAPI{claims: [][]client.Claimed{{c}, {again}}, resultErr: client.ErrUnavailable}
+	fw := newFW()
+	a, _ := newAgent(t, api, fw)
+	for i := 0; i < 2; i++ {
+		if err := a.cycle(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(fw.blocks) != 1 {
+		t.Fatalf("applied %d times", len(fw.blocks))
+	}
+	if len(api.results) != 2 {
+		t.Fatalf("results %+v", api.results)
+	}
+	r1, r2 := api.results[0], api.results[1]
+	if r1.token == r2.token || r2.token != again.ClaimToken {
+		t.Fatal("the redelivery must be reported with its new claim token")
+	}
+	if r1.status != r2.status || r1.output != r2.output || r1.code != r2.code || r2.output != "applied" {
+		t.Fatalf("outcomes differ: %+v %+v", r1, r2)
+	}
+}
+
+func b64(b []byte) string { return base64.StdEncoding.EncodeToString(b) }
+
+func TestRedeliveryAfterRestartUsesThePersistedJournal(t *testing.T) {
+	s := signer{t, testKey(t)}
+	c := s.block(target, 86400)
+	api := &fakeAPI{claims: [][]client.Claimed{{c}}, resultErr: client.ErrUnavailable}
+	fw := newFW()
+	a, clk := newAgent(t, api, fw)
+	if err := a.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	again := c
+	again.ClaimToken = uuid.New()
+	api2 := &fakeAPI{claims: [][]client.Claimed{{again}}}
+	b := &Agent{API: api2, FW: fw, StatePath: a.StatePath, CredentialPath: a.CredentialPath, DisabledPath: a.DisabledPath,
+		Cfg: a.Cfg, HostID: hostID, Now: clk.Now, Logger: a.Logger, Resolve: a.Resolve, ErrorPause: time.Nanosecond}
+	if err := b.start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	blocksBefore := len(fw.blocks)
+	if err := b.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(fw.blocks) != blocksBefore {
+		t.Fatal("redelivered command applied again")
+	}
+	if len(api2.results) != 1 || api2.results[0].output != "applied" || api2.results[0].token != again.ClaimToken {
+		t.Fatalf("results %+v", api2.results)
+	}
+}
+
+func TestDenylistedTargetIsRefused(t *testing.T) {
+	route := filepath.Join(t.TempDir(), "route")
+	// 203.0.113.7 as the default gateway (host byte order, little-endian).
+	content := "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\neth0\t00000000\t077100CB\t0003\t0\t0\t100\t00000000\t0\t0\t0\n"
+	if err := os.WriteFile(route, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := signer{t, testKey(t)}
+	c := s.block(target, 86400)
+	api := &fakeAPI{claims: [][]client.Claimed{{c}}}
+	fw := newFW()
+	a, _ := newAgent(t, api, fw)
+	a.Sources = denylist.Sources{ProcRoute: route, Nft: fw}
+	if err := a.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(fw.blocks) != 0 {
+		t.Fatalf("blocked %v", fw.blocks)
+	}
+	if len(api.results) != 1 || api.results[0].status != "failed" || api.results[0].output != "rejected:denylist:gateway" {
+		t.Fatalf("results %+v", api.results)
+	}
+}
+
+func TestDisabledRejectsEverything(t *testing.T) {
+	s := signer{t, testKey(t)}
+	block := s.block(target, 86400)
+	unblock := s.command(uuid.New(), orgID, verify.ActionUnblock, target, 0, t0)
+	api := &fakeAPI{claims: [][]client.Claimed{{block, unblock}}}
+	fw := newFW()
+	a, _ := newAgent(t, api, fw)
+	if err := os.WriteFile(a.DisabledPath, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(fw.blocks)+len(fw.unblocks) != 0 {
+		t.Fatalf("firewall touched: %v %v", fw.blocks, fw.unblocks)
+	}
+	for _, r := range api.results {
+		if r.status != "failed" || r.output != "rejected:disabled" {
+			t.Fatalf("result %+v", r)
+		}
+	}
+	if len(api.results) != 2 {
+		t.Fatalf("results %+v", api.results)
+	}
+}
+
+func TestRateLimit(t *testing.T) {
+	s := signer{t, testKey(t)}
+	var batch []client.Claimed
+	for i := 0; i < 61; i++ {
+		ip := netip.AddrFrom4([4]byte{203, 0, 113, byte(10 + i)})
+		batch = append(batch, s.block(ip, 3600))
+	}
+	api := &fakeAPI{claims: [][]client.Claimed{batch}}
+	fw := newFW()
+	a, clk := newAgent(t, api, fw)
+	if err := a.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(fw.blocks) != 60 {
+		t.Fatalf("applied %d", len(fw.blocks))
+	}
+	last := api.results[60]
+	if last.status != "failed" || last.output != "rejected:limit" {
+		t.Fatalf("61st: %+v", last)
+	}
+	// A minute later the window has moved.
+	clk.now = clk.now.Add(time.Minute)
+	api.claims = [][]client.Claimed{{s.command(uuid.New(), orgID, verify.ActionBlock, netip.MustParseAddr("203.0.113.200"), 3600, clk.now.Add(-time.Minute))}}
+	if err := a.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if api.results[len(api.results)-1].output != "applied" {
+		t.Fatalf("after a minute: %+v", api.results[len(api.results)-1])
+	}
+}
+
+func TestActiveLimit(t *testing.T) {
+	s := signer{t, testKey(t)}
+	api := &fakeAPI{claims: [][]client.Claimed{{s.block(target, 3600), s.block(netip.MustParseAddr("203.0.113.8"), 3600), s.block(target, 7200)}}}
+	fw := newFW()
+	a, _ := newAgent(t, api, fw)
+	a.Cfg.MaxActive = 1
+	if err := a.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got := []string{api.results[0].output, api.results[1].output, api.results[2].output}
+	if got[0] != "applied" || got[1] != "rejected:limit" || got[2] != "applied" {
+		t.Fatalf("got %v (refreshing an address already blocked is not a new block)", got)
+	}
+}
+
+func TestWrongOrganizationIsRefused(t *testing.T) {
+	s := signer{t, testKey(t)}
+	first := s.block(target, 3600)
+	foreign := s.command(uuid.New(), otherOr, verify.ActionBlock, netip.MustParseAddr("203.0.113.9"), 3600, t0)
+	api := &fakeAPI{claims: [][]client.Claimed{{first, foreign}}}
+	fw := newFW()
+	a, _ := newAgent(t, api, fw)
+	if err := a.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(fw.blocks) != 1 || fw.blocks[0] != target {
+		t.Fatalf("blocks %v", fw.blocks)
+	}
+	if api.results[1].status != "failed" || api.results[1].output != "rejected:wrong_organization" {
+		t.Fatalf("result %+v", api.results[1])
+	}
+	if st := loadState(t, a); st.OrganizationID != orgID {
+		t.Fatalf("pinned organization %v", st.OrganizationID)
+	}
+}
+
+func TestCommandIDMustMatchTheClaim(t *testing.T) {
+	s := signer{t, testKey(t)}
+	c := s.block(target, 3600)
+	c.ID = uuid.New() // a signed command replayed under another row id
+	api := &fakeAPI{claims: [][]client.Claimed{{c}}}
+	fw := newFW()
+	a, _ := newAgent(t, api, fw)
+	if err := a.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(fw.blocks) != 0 || api.results[0].output != "rejected:payload" {
+		t.Fatalf("blocks %v results %+v", fw.blocks, api.results)
+	}
+}
+
+func TestBadSignatureAndExpiredAreRefused(t *testing.T) {
+	s := signer{t, testKey(t)}
+	forged := s.block(target, 3600)
+	forged.Signature = s.block(netip.MustParseAddr("203.0.113.8"), 3600).Signature
+	expired := s.command(uuid.New(), orgID, verify.ActionBlock, target, 3600, t0.Add(-time.Hour))
+	api := &fakeAPI{claims: [][]client.Claimed{{forged, expired}}}
+	fw := newFW()
+	a, _ := newAgent(t, api, fw)
+	if err := a.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(fw.blocks) != 0 || api.results[0].output != "rejected:signature" || api.results[1].output != "rejected:expired" {
+		t.Fatalf("blocks %v results %+v", fw.blocks, api.results)
+	}
+}
+
+func TestUnblock(t *testing.T) {
+	s := signer{t, testKey(t)}
+	block := s.block(target, 3600)
+	unblock := s.command(uuid.New(), orgID, verify.ActionUnblock, target, 0, t0)
+	unblockAgain := s.command(uuid.New(), orgID, verify.ActionUnblock, target, 0, t0)
+	api := &fakeAPI{claims: [][]client.Claimed{{block, unblock, unblockAgain}}}
+	fw := newFW()
+	a, _ := newAgent(t, api, fw)
+	if err := a.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if api.results[1].output != "applied" || api.results[2].output != "noop" || api.results[2].status != "succeeded" {
+		t.Fatalf("results %+v", api.results)
+	}
+	if st := loadState(t, a); len(st.Blocks) != 0 {
+		t.Fatalf("state keeps %v", st.Blocks)
+	}
+}
+
+func TestUnauthorizedNeverPurges(t *testing.T) {
+	s := signer{t, testKey(t)}
+	api := &fakeAPI{claims: [][]client.Claimed{{s.block(target, 86400)}}}
+	fw := newFW()
+	a, clk := newAgent(t, api, fw)
+	if err := a.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	api.claimErr, api.blocksErr = client.ErrUnauthorized, client.ErrUnauthorized
+	for i := 0; i < 10; i++ {
+		clk.now = clk.now.Add(ReconcileEvery) // every cycle also reconciles
+		if err := a.cycle(context.Background()); !errors.Is(err, client.ErrUnauthorized) {
+			t.Fatalf("cycle %d: %v", i, err)
+		}
+	}
+	if api.blocksN < 10 {
+		t.Fatalf("reconciliation ran %d times", api.blocksN)
+	}
+	if len(fw.unblocks) != 0 || fw.deletes != 0 {
+		t.Fatalf("unblocks %v deletes %d", fw.unblocks, fw.deletes)
+	}
+	if _, ok := fw.elems[target]; !ok {
+		t.Fatal("block removed")
+	}
+	if _, err := os.Stat(a.CredentialPath); err != nil {
+		t.Fatal("credential removed on a 401")
+	}
+	if st := loadState(t, a); len(st.Blocks) != 1 {
+		t.Fatalf("state %+v", st.Blocks)
+	}
+}
+
+func TestRevokedPurgesAndStops(t *testing.T) {
+	s := signer{t, testKey(t)}
+	api := &fakeAPI{claims: [][]client.Claimed{{s.block(target, 86400)}}}
+	fw := newFW()
+	a, _ := newAgent(t, api, fw)
+	if err := a.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	api.claimErr = client.ErrRevoked
+	err := a.Run(context.Background())
+	if !errors.Is(err, ErrExitRevoked) {
+		t.Fatalf("Run: %v", err)
+	}
+	if fw.deletes != 1 || fw.exists {
+		t.Fatalf("table not deleted: %d", fw.deletes)
+	}
+	for _, p := range []string{a.CredentialPath, a.StatePath} {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s still present", p)
+		}
+	}
+}
+
+func TestRevokedOnBlocksPurgesToo(t *testing.T) {
+	api := &fakeAPI{blocksErr: client.ErrRevoked}
+	fw := newFW()
+	dir := t.TempDir()
+	a := &Agent{API: api, FW: fw, StatePath: filepath.Join(dir, "s"), CredentialPath: filepath.Join(dir, "c"), DisabledPath: filepath.Join(dir, "d"),
+		Cfg: config.Defaults(), HostID: hostID, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Resolve: func(context.Context) ([]netip.Addr, error) { return nil, nil }}
+	if err := a.Run(context.Background()); !errors.Is(err, ErrExitRevoked) || fw.deletes != 1 {
+		t.Fatalf("Run: %v, deletes %d", err, fw.deletes)
+	}
+}
+
+func TestReconcileRemovesOnlyWhatTheServerDropped(t *testing.T) {
+	s := signer{t, testKey(t)}
+	ipB := netip.MustParseAddr("203.0.113.8")
+	cA, cB := s.block(target, 86400), s.block(ipB, 86400)
+	api := &fakeAPI{claims: [][]client.Claimed{{cA, cB}}}
+	fw := newFW()
+	a, _ := newAgent(t, api, fw)
+	if err := a.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	api.blocksErr = client.ErrUnavailable
+	if err := a.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(fw.unblocks) != 0 {
+		t.Fatalf("unreachable server removed %v", fw.unblocks)
+	}
+
+	api.blocksErr = nil
+	api.blocks = []uuid.UUID{cA.ID}
+	if err := a.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(fw.unblocks) != 1 || fw.unblocks[0] != ipB {
+		t.Fatalf("unblocks %v", fw.unblocks)
+	}
+	st := loadState(t, a)
+	if _, ok := st.Blocks[cA.ID]; !ok || len(st.Blocks) != 1 {
+		t.Fatalf("state %+v", st.Blocks)
+	}
+}
+
+func TestReconcileKeepsUnreportedBlocks(t *testing.T) {
+	s := signer{t, testKey(t)}
+	c := s.block(target, 86400)
+	api := &fakeAPI{claims: [][]client.Claimed{{c}}, resultErr: client.ErrUnavailable}
+	fw := newFW()
+	a, _ := newAgent(t, api, fw)
+	if err := a.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	api.blocks = []uuid.UUID{}
+	if err := a.reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(fw.unblocks) != 0 {
+		t.Fatal("a block whose result never reached the server was removed")
+	}
+}
+
+func TestTableRebuiltAfterFlush(t *testing.T) {
+	s := signer{t, testKey(t)}
+	ipB := netip.MustParseAddr("203.0.113.8")
+	short := s.block(ipB, 60)
+	api := &fakeAPI{claims: [][]client.Claimed{{s.block(target, 86400), short}}}
+	fw := newFW()
+	a, clk := newAgent(t, api, fw)
+	if err := a.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// `systemctl reload nftables` flushed the ruleset; the short block is over.
+	fw.exists = false
+	fw.elems = map[netip.Addr]time.Duration{}
+	ensures := fw.ensures
+	clk.now = clk.now.Add(2 * time.Minute)
+	if err := a.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if fw.ensures != ensures+1 || !fw.exists {
+		t.Fatal("table not recreated")
+	}
+	if len(fw.elems) != 1 {
+		t.Fatalf("elements %v", fw.elems)
+	}
+	ttl, ok := fw.elems[target]
+	if !ok || ttl != 86400*time.Second-2*time.Minute {
+		t.Fatalf("remaining time %v", ttl)
+	}
+}
+
+func TestTamperedStateIsNotReapplied(t *testing.T) {
+	s := signer{t, testKey(t)}
+	c := s.block(target, 86400)
+	api := &fakeAPI{claims: [][]client.Claimed{{c}}}
+	fw := newFW()
+	a, _ := newAgent(t, api, fw)
+	if err := a.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	st := loadState(t, a)
+	b := st.Blocks[c.ID]
+	b.IP = netip.MustParseAddr("198.51.100.99") // edited on disk
+	st.Blocks[c.ID] = b
+	if err := st.Save(a.StatePath); err != nil {
+		t.Fatal(err)
+	}
+	fw2 := newFW()
+	a2 := &Agent{API: &fakeAPI{}, FW: fw2, StatePath: a.StatePath, CredentialPath: a.CredentialPath, DisabledPath: a.DisabledPath,
+		Cfg: a.Cfg, HostID: hostID, Now: a.Now, Logger: a.Logger, Resolve: a.Resolve}
+	if err := a2.start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(fw2.blocks) != 0 {
+		t.Fatalf("tampered block reapplied: %v", fw2.blocks)
+	}
+}
+
+func TestCorruptStateAtStartIsEmptyAndRuns(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.json")
+	if err := os.WriteFile(path, []byte(`{"host_id":"3333`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fw := newFW()
+	a := &Agent{API: &fakeAPI{}, FW: fw, StatePath: path, CredentialPath: filepath.Join(dir, "c"), DisabledPath: filepath.Join(dir, "d"),
+		Cfg: config.Defaults(), HostID: hostID, Now: func() time.Time { return t0 }, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Resolve: func(context.Context) ([]netip.Addr, error) { return nil, nil }}
+	if err := a.start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if a.st.HostID != hostID || len(a.st.Blocks) != 0 {
+		t.Fatalf("state %+v", a.st)
+	}
+}

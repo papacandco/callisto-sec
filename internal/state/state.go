@@ -25,6 +25,10 @@ type Block struct {
 	Payload   json.RawMessage `json:"payload"`
 	Signature string          `json:"signature"`
 	Kid       string          `json:"kid"`
+	// Reported is set once secd accepted the result. Reconciliation only
+	// removes reported blocks: an unreported one is not yet in the server's
+	// list of active blocks.
+	Reported bool `json:"reported"`
 }
 
 // Seen is the outcome reported for one command, kept until its expiry plus
