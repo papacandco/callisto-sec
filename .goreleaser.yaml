@@ -32,6 +32,7 @@ archives:
       - LICENSE
       - README.md
       - SECURITY.md
+      - docs/how-it-works.md
       - deploy/callisto-sec.service
 
 checksum:
