@@ -56,6 +56,42 @@ func TestSaveLoadRoundTrip(t *testing.T) {
 	}
 }
 
+// TestSaveOwnedReplacesAPlantedSymlink: root saving for the service user
+// never writes, chmods or chowns through a link planted at the path.
+func TestSaveOwnedReplacesAPlantedSymlink(t *testing.T) {
+	dir := t.TempDir()
+	victim := filepath.Join(dir, "victim")
+	if err := os.WriteFile(victim, []byte("root only\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "state.json")
+	if err := os.Symlink(victim, path); err != nil {
+		t.Fatal(err)
+	}
+	if err := New(uuid.New()).SaveOwned(path, os.Getuid(), os.Getgid()); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(victim)
+	vi, _ := os.Stat(victim)
+	if string(raw) != "root only\n" || vi.Mode().Perm() != 0o640 {
+		t.Fatalf("victim touched: %q %v", raw, vi.Mode())
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+		t.Fatalf("state: %v %v", info, err)
+	}
+	if !testing.Short() && os.Getuid() != 0 {
+		// Giving the file to another user needs root: refused, nothing left behind.
+		if err := New(uuid.New()).SaveOwned(filepath.Join(dir, "other.json"), os.Getuid()+1, os.Getgid()); err == nil {
+			t.Fatal("chown to another user succeeded without privilege")
+		}
+		entries, _ := os.ReadDir(dir)
+		if len(entries) != 2 { // victim and state.json
+			t.Fatalf("leftovers: %v", entries)
+		}
+	}
+}
+
 func TestLoadAbsentIsEmpty(t *testing.T) {
 	s, err := Load(filepath.Join(t.TempDir(), "state.json"))
 	if err != nil || s.Blocks == nil || s.Seen == nil || len(s.Blocks) != 0 || s.HostID != uuid.Nil {

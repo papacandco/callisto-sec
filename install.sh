@@ -189,6 +189,10 @@ EOF
 	chown root:root "$ETC/config.toml"
 	chmod 0644 "$ETC/config.toml"
 fi
+# Never chown or chmod through a link: install -d would follow one.
+if [ -L "$LIB" ]; then
+	die "$LIB is a symbolic link: nothing changed"
+fi
 install -d -m 0700 -o "$SERVICE_USER" -g "$SERVICE_USER" "$LIB"
 
 modprobe nf_tables 2>/dev/null || say "modprobe nf_tables failed: assuming nf_tables is built into the kernel"

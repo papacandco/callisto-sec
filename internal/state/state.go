@@ -91,7 +91,15 @@ func Load(path string) (State, error) {
 
 // Save writes the state atomically: a 0600 temporary file in the same
 // directory, fsync, rename, then fsync of the directory.
-func (s State) Save(path string) error {
+func (s State) Save(path string) error { return s.SaveOwned(path, -1, -1) }
+
+// SaveOwned is Save for a caller running as root on behalf of the service
+// user: the temporary file is given to uid:gid through its descriptor
+// (fchown) before the rename, so nothing is ever chowned by path in a
+// directory the service user can write to. The rename replaces whatever
+// sits at path, a planted symlink included, without following it.
+// uid < 0 keeps the owner.
+func (s State) SaveOwned(path string, uid, gid int) error {
 	raw, err := json.Marshal(s)
 	if err != nil {
 		return err
@@ -111,6 +119,11 @@ func (s State) Save(path string) error {
 	}()
 	if err := tmp.Chmod(0o600); err != nil {
 		return err
+	}
+	if uid >= 0 {
+		if err := tmp.Chown(uid, gid); err != nil {
+			return err
+		}
 	}
 	if _, err := tmp.Write(raw); err != nil {
 		return err

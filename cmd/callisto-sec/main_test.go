@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -62,7 +63,6 @@ type env struct {
 	enrollCode string
 	newHost    uuid.UUID
 	newOrg     uuid.UUID
-	chowned    []string
 }
 
 func setup(t *testing.T) *env {
@@ -87,9 +87,107 @@ func setup(t *testing.T) *env {
 		e.enrollCode = code
 		return client.Enrollment{HostID: e.newHost, OrganizationID: e.newOrg, Credential: testCred}, nil
 	}
-	deps.lookupIDs = func(string) (int, int, error) { return 990, 990, nil }
-	deps.chown = func(p string, _, _ int) error { e.chowned = append(e.chowned, p); return nil }
+	// The service user is the test user: fchown to oneself needs no privilege.
+	deps.lookupIDs = func(string) (int, int, error) { return os.Getuid(), os.Getgid(), nil }
 	return e
+}
+
+func ownerOf(t *testing.T, path string) int {
+	t.Helper()
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return int(info.Sys().(*syscall.Stat_t).Uid)
+}
+
+// plantSymlinks puts, in the state directory the service user can write
+// to, links from the credential and the state to files root must never
+// hand over (here stand-ins with known content and mode).
+func plantSymlinks(t *testing.T, e *env) []string {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(deps.paths.State), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var victims []string
+	for _, link := range []string{deps.paths.State, deps.paths.Credential} {
+		victim := filepath.Join(e.dir, "victim-"+filepath.Base(link))
+		if err := os.WriteFile(victim, []byte("root only\n"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(victim, link); err != nil {
+			t.Fatal(err)
+		}
+		victims = append(victims, victim)
+	}
+	return victims
+}
+
+func TestEnrollReplacesPlantedSymlinksInsteadOfFollowingThem(t *testing.T) {
+	e := setup(t)
+	victims := plantSymlinks(t, e)
+	if code, out := e.run("enroll", "--code", testCode); code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	for _, v := range victims {
+		raw, err := os.ReadFile(v)
+		info, _ := os.Stat(v)
+		if err != nil || string(raw) != "root only\n" || info.Mode().Perm() != 0o640 {
+			t.Fatalf("%s touched through the link: %q %v", v, raw, info.Mode())
+		}
+	}
+	for _, p := range []string{deps.paths.State, deps.paths.Credential} {
+		info, err := os.Lstat(p)
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+			t.Fatalf("%s: %v %v", p, info, err)
+		}
+	}
+}
+
+func TestEnrollRefusesASymlinkedStateDirectory(t *testing.T) {
+	e := setup(t)
+	elsewhere := filepath.Join(e.dir, "elsewhere")
+	if err := os.Mkdir(elsewhere, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, filepath.Dir(deps.paths.State)); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := e.run("enroll", "--code", testCode); code != 1 {
+		t.Fatalf("exit %d", code)
+	}
+	entries, _ := os.ReadDir(elsewhere)
+	info, _ := os.Stat(elsewhere)
+	if len(entries) != 0 || info.Mode().Perm() != 0o755 {
+		t.Fatalf("wrote or changed through the link: %v %v", entries, info.Mode())
+	}
+}
+
+func TestOwnDirRefusesSymlinkAndForeignOwner(t *testing.T) {
+	dir := t.TempDir()
+	real := filepath.Join(dir, "real")
+	if err := os.Mkdir(real, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := ownDir(link, os.Getuid(), os.Getgid()); err == nil {
+		t.Fatal("symlinked directory accepted")
+	}
+	if os.Getuid() != 0 {
+		// Owned by the test user, who is neither root nor the target user.
+		if err := ownDir(real, os.Getuid()+1, os.Getgid()); err == nil {
+			t.Fatal("directory of a foreign owner accepted")
+		}
+	}
+	if err := ownDir(real, os.Getuid(), os.Getgid()); err != nil {
+		t.Fatal(err)
+	}
+	if info, _ := os.Stat(real); info.Mode().Perm() != 0o700 {
+		t.Fatalf("mode %v", info.Mode())
+	}
 }
 
 func (e *env) run(args ...string) (int, string) {
@@ -100,7 +198,10 @@ func (e *env) run(args ...string) (int, string) {
 
 func (e *env) enrolled(t *testing.T, host uuid.UUID) {
 	t.Helper()
-	if err := writeCredential(deps.paths.Credential, credentialFile{HostID: host, Credential: testCred}); err != nil {
+	if err := os.MkdirAll(filepath.Dir(deps.paths.Credential), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCredential(deps.paths.Credential, credentialFile{HostID: host, Credential: testCred}, -1, -1); err != nil {
 		t.Fatal(err)
 	}
 	st := state.New(host)
@@ -140,8 +241,10 @@ func TestEnrollReadsTheCodeFromEnvAndNeverPrintsIt(t *testing.T) {
 	if err != nil || st.HostID != e.newHost || st.OrganizationID != e.newOrg {
 		t.Fatalf("state %+v %v", st, err)
 	}
-	if len(e.chowned) < 2 {
-		t.Fatalf("files not given to callisto-sec: %v", e.chowned)
+	for _, p := range []string{filepath.Dir(deps.paths.Credential), deps.paths.Credential, deps.paths.State} {
+		if ownerOf(t, p) != os.Getuid() {
+			t.Fatalf("%s not given to the service user", p)
+		}
 	}
 
 	// The flag wins over the environment, and a missing code is a usage error.

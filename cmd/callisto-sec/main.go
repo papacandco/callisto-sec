@@ -63,7 +63,6 @@ var deps = struct {
 	newAPI      func(endpoint, credential, version string) (client.API, error)
 	enroll      func(ctx context.Context, endpoint, code, hostName, version string) (client.Enrollment, error)
 	lookupIDs   func(name string) (uid, gid int, err error)
-	chown       func(path string, uid, gid int) error
 }{
 	paths: paths{
 		Config:     "/etc/callisto-sec/config.toml",
@@ -90,7 +89,6 @@ var deps = struct {
 	},
 	enroll:    client.Enroll,
 	lookupIDs: lookupIDs,
-	chown:     os.Chown,
 }
 
 func main() {
@@ -172,15 +170,17 @@ func readCredential(path string) (credentialFile, error) {
 	return c, nil
 }
 
-func writeCredential(path string, c credentialFile) error {
+// writeCredential writes the credential atomically. Run as root for the
+// service user (uid >= 0), the temporary file is given away through its
+// descriptor before the rename: never chown by path in a directory the
+// service user can write to, where a planted symlink would redirect it. The
+// rename replaces a planted symlink rather than following it.
+func writeCredential(path string, c credentialFile, uid, gid int) error {
 	raw, err := json.Marshal(c)
 	if err != nil {
 		return err
 	}
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
 	tmp, err := os.CreateTemp(dir, ".credential-*.tmp")
 	if err != nil {
 		return err
@@ -196,6 +196,11 @@ func writeCredential(path string, c credentialFile) error {
 	if err := tmp.Chmod(0o600); err != nil {
 		return err
 	}
+	if uid >= 0 {
+		if err := tmp.Chown(uid, gid); err != nil {
+			return err
+		}
+	}
 	if _, err := tmp.Write(append(raw, '\n')); err != nil {
 		return err
 	}
@@ -210,6 +215,41 @@ func writeCredential(path string, c credentialFile) error {
 	}
 	ok = true
 	return nil
+}
+
+// ownDir creates dir (0700) if needed and gives it to uid:gid without ever
+// following a link: it is opened with O_NOFOLLOW|O_DIRECTORY, checked to be
+// owned by root or by uid already, then changed through the descriptor
+// (fchown, fchmod). A symlink, a non-directory or a directory of any other
+// owner is refused.
+func ownDir(dir string, uid, gid int) error {
+	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+		return err
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("%s is not a plain directory: %w", dir, err)
+	}
+	f := os.NewFile(uintptr(fd), dir)
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !info.IsDir() {
+		return fmt.Errorf("%s is not a plain directory", dir)
+	}
+	if owner := int(st.Uid); owner != 0 && owner != uid {
+		return fmt.Errorf("%s belongs to uid %d, neither root nor %s", dir, owner, ServiceUser)
+	}
+	if err := f.Chown(uid, gid); err != nil {
+		return err
+	}
+	return f.Chmod(0o700)
 }
 
 func lookupIDs(name string) (int, int, error) {
@@ -315,6 +355,19 @@ func cmdEnroll(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "callisto-sec enroll: system user %s missing (install.sh creates it)\n", ServiceUser)
 		return 1
 	}
+	// The state directory is writable by the service user: it is checked
+	// before anything is written into it, and nothing in it is ever changed
+	// by path (see ownDir, writeCredential, state.SaveOwned).
+	if err := ownDir(filepath.Dir(deps.paths.Credential), uid, gid); err != nil {
+		fmt.Fprintf(stderr, "callisto-sec enroll: refusing the state directory: %v\n", err)
+		return 1
+	}
+	if filepath.Dir(deps.paths.State) != filepath.Dir(deps.paths.Credential) {
+		if err := ownDir(filepath.Dir(deps.paths.State), uid, gid); err != nil {
+			fmt.Fprintf(stderr, "callisto-sec enroll: refusing the state directory: %v\n", err)
+			return 1
+		}
+	}
 
 	// A machine already enrolled starts from scratch: the blocks of the old
 	// identity go, and the old host is revoked by the server on re-enrollment.
@@ -347,21 +400,15 @@ func cmdEnroll(args []string, stdout, stderr io.Writer) int {
 	}
 
 	cred := credentialFile{HostID: enr.HostID, OrganizationID: enr.OrganizationID, Credential: enr.Credential}
-	if err := writeCredential(deps.paths.Credential, cred); err != nil {
+	if err := writeCredential(deps.paths.Credential, cred, uid, gid); err != nil {
 		fmt.Fprintln(stderr, "callisto-sec enroll: cannot write the credential")
 		return 1
 	}
 	st := state.New(enr.HostID)
 	st.OrganizationID = enr.OrganizationID
-	if err := st.Save(deps.paths.State); err != nil {
+	if err := st.SaveOwned(deps.paths.State, uid, gid); err != nil {
 		fmt.Fprintln(stderr, "callisto-sec enroll: cannot write the state")
 		return 1
-	}
-	for _, p := range []string{filepath.Dir(deps.paths.Credential), deps.paths.Credential, deps.paths.State} {
-		if err := deps.chown(p, uid, gid); err != nil {
-			fmt.Fprintf(stderr, "callisto-sec enroll: cannot give %s to %s\n", p, ServiceUser)
-			return 1
-		}
 	}
 	fmt.Fprintf(stdout, "enrolled: host_id %s, host name %s\n", enr.HostID, hostName)
 	return 0
