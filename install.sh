@@ -149,7 +149,7 @@ if command -v cosign >/dev/null 2>&1; then
 	cosign verify-blob \
 		--certificate "$TMP/checksums.txt.pem" \
 		--signature "$TMP/checksums.txt.sig" \
-		--certificate-identity-regexp '^https://github.com/papacandco/callisto-sec/' \
+		--certificate-identity-regexp '^https://github.com/papacandco/callisto-sec/\.github/workflows/release\.yml@refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$' \
 		--certificate-oidc-issuer https://token.actions.githubusercontent.com \
 		"$TMP/checksums.txt" >/dev/null 2>&1 || die "cosign signature of checksums.txt does not verify: nothing installed"
 	grep -qxF "$EXPECTED  $ARCHIVE" "$TMP/checksums.txt" || die "$ARCHIVE is not listed in the signed checksums.txt: nothing installed"

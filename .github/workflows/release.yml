@@ -1,19 +1,24 @@
 name: release
 
-# Publishes vX.Y.Z from a SIGNED annotated tag only:
+# Publishes vX.Y.Z from a SIGNED annotated tag on a commit of main only:
 #   archives (linux amd64/arm64), checksums.txt, its keyless cosign signature
 #   (checksums.txt.sig + checksums.txt.pem), SBOMs, a build provenance
 #   attestation, and an install.sh carrying the version and the archives'
 #   SHA-256. The SHA-256 of install.sh goes into the release notes; callisto-app
 #   pins it (App\Services\Security\CallistoSecRelease).
+#
+# Every action is pinned by full commit SHA (tag in the comment) and
+# goreleaser by exact version: this job can mint an OIDC token and publish.
+# The checks below run from the tagged commit's own copy of this file, so the
+# owner must also restrict who may create v* tags (repository ruleset) and
+# put required reviewers on the `release` environment; GitHub enforces those.
 
 on:
   push:
     tags:
       - "v*"
 
-permissions:
-  contents: read
+permissions: {}
 
 env:
   GOTOOLCHAIN: local
@@ -23,34 +28,40 @@ env:
 jobs:
   release:
     runs-on: ubuntu-24.04
+    environment: release
     permissions:
       contents: write # the GitHub release
       id-token: write # keyless cosign and provenance
       attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: refuse a tag that is not signed
+      - name: refuse a tag that is not signed, or not on main
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha=$(git rev-parse "refs/tags/${GITHUB_REF_NAME}")
-          if [ "$(git cat-file -t "$sha")" != "tag" ]; then
-            echo "lightweight tag refused: push a signed annotated tag"; exit 1
-          fi
-          verified=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${sha}" --jq .verification.verified)
-          if [ "$verified" != "true" ]; then
-            echo "tag signature not verified by GitHub: refused"; exit 1
-          fi
           case "${GITHUB_REF_NAME}" in
             v[0-9]*.[0-9]*.[0-9]*) ;;
             *) echo "tag must be vX.Y.Z"; exit 1 ;;
           esac
+          tag_obj=$(git rev-parse "refs/tags/${GITHUB_REF_NAME}")
+          if [ "$(git cat-file -t "$tag_obj")" != "tag" ]; then
+            echo "lightweight tag refused: push a signed annotated tag"; exit 1
+          fi
+          verified=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${tag_obj}" --jq .verification.verified)
+          if [ "$verified" != "true" ]; then
+            echo "tag signature not verified by GitHub: refused"; exit 1
+          fi
+          sha=$(git rev-parse "refs/tags/${GITHUB_REF_NAME}^{commit}")
+          git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null || { echo "origin/main not fetched"; exit 1; }
+          if ! git merge-base --is-ancestor "$sha" origin/main; then
+            echo "tagged commit $sha is not on main (reviewed): refused"; exit 1
+          fi
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: "1.24"
 
@@ -63,16 +74,16 @@ jobs:
       - name: production keys only
         run: CALLISTO_SEC_RELEASE=1 go test ./internal/verify/ -run TestProductionKeysOnly -v
 
-      - uses: sigstore/cosign-installer@v3
+      - uses: sigstore/cosign-installer@7e8b541eb2e61bf99390e1afd4be13a184e9ebc5 # v3.10.1
         with:
           cosign-release: v2.4.1
 
-      - uses: anchore/sbom-action/download-syft@v0
+      - uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
 
-      - uses: goreleaser/goreleaser-action@v6
+      - uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6.4.0
         with:
           distribution: goreleaser
-          version: "~> v2"
+          version: "v2.20.5"
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -81,7 +92,7 @@ jobs:
         run: |
           found=0
           for b in dist/*/callisto-sec; do
-            if grep -a -q 'csk-test-1' "$b"; then echo "$b contains the test kid"; found=1; fi
+            if grep -a -q -e 'csk-test-1' -e 'A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=' "$b"; then echo "$b contains the test key"; found=1; fi
           done
           [ "$found" -eq 0 ]
 
@@ -102,7 +113,7 @@ jobs:
             --output-certificate dist/checksums.txt.pem \
             dist/checksums.txt
 
-      - uses: actions/attest-build-provenance@v2
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0
         with:
           subject-path: |
             dist/*.tar.gz
