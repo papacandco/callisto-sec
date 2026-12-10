@@ -1,0 +1,4 @@
+/dist/
+/callisto-sec
+*.test
+*.out

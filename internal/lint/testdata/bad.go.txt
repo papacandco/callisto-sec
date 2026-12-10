@@ -1,0 +1,11 @@
+package bad
+
+import (
+	"os"
+	"os/exec"
+)
+
+func run() {
+	_ = exec.Cmd{}
+	_, _ = os.StartProcess("/bin/true", nil, &os.ProcAttr{})
+}
