@@ -13,6 +13,7 @@ import (
 	"errors"
 	"io/fs"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"net/url"
@@ -87,12 +88,33 @@ type Agent struct {
 	Resolve func(ctx context.Context) ([]netip.Addr, error)
 	// ErrorPause is the wait after a failed claim; 0 means DefaultErrorPause.
 	ErrorPause time.Duration
+	// Sleep waits d or until ctx ends; nil uses a timer. Jitter returns a
+	// random extra in [0, max); nil uses math/rand. Both exist for the tests.
+	Sleep  func(ctx context.Context, d time.Duration)
+	Jitter func(max time.Duration) time.Duration
 
 	st                                    state.State
 	recent                                []time.Time
 	lastTable, lastReconcile, lastResolve time.Time
 	saves                                 int // state writes, for the tests
+
+	// Claim pacing (see paceAfter).
+	pause, backoff time.Duration
+	immediate      int
+	lastPaceLog    time.Time
 }
+
+// Claim pacing: a claim that comes back in less than MinClaimInterval with
+// no command (a gateway answering at once, broken or rogue) is followed by
+// a pause of at least MinClaimInterval plus jitter, doubling on each such
+// answer up to MaxClaimBackoff. A claim that waited (a real long poll) or
+// that carried a command resets it. The matching log line is written at
+// most once per PaceLogEvery, with the number of immediate answers since.
+const (
+	MinClaimInterval = time.Second
+	MaxClaimBackoff  = 30 * time.Second
+	PaceLogEvery     = time.Minute
+)
 
 func (a *Agent) defaults() {
 	if a.Now == nil {
@@ -110,6 +132,48 @@ func (a *Agent) defaults() {
 	if a.Sources.Nft == nil && a.FW != nil {
 		a.Sources.Nft = a.FW
 	}
+	if a.Sleep == nil {
+		a.Sleep = sleepCtx
+	}
+	if a.Jitter == nil {
+		a.Jitter = func(max time.Duration) time.Duration {
+			if max <= 0 {
+				return 0
+			}
+			return rand.N(max)
+		}
+	}
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
+	}
+}
+
+// paceAfter returns the pause before the next claim, given how long the
+// last successful claim took and how many commands it carried.
+func (a *Agent) paceAfter(took time.Duration, commands int) time.Duration {
+	if commands > 0 || took >= MinClaimInterval {
+		a.backoff = 0
+		return 0
+	}
+	if a.backoff == 0 {
+		a.backoff = MinClaimInterval
+	} else {
+		a.backoff = min(2*a.backoff, MaxClaimBackoff)
+	}
+	a.immediate++
+	if now := a.Now(); a.lastPaceLog.IsZero() || now.Sub(a.lastPaceLog) >= PaceLogEvery {
+		a.Logger.Warn("gateway answered at once with no command; pacing claims",
+			"error_class", "claim_immediate", "immediate_claims", a.immediate, "pause", a.backoff.String())
+		a.immediate = 0
+		a.lastPaceLog = now
+	}
+	return min(a.backoff+a.Jitter(a.backoff/4), MaxClaimBackoff)
 }
 
 // Run starts the agent and loops until ctx ends (nil) or the host is
@@ -124,13 +188,14 @@ func (a *Agent) Run(ctx context.Context) error {
 		if errors.Is(err, ErrExitRevoked) {
 			return err
 		}
-		if err != nil && ctx.Err() == nil {
-			t := time.NewTimer(a.ErrorPause)
-			select {
-			case <-ctx.Done():
-				t.Stop()
-			case <-t.C:
-			}
+		if ctx.Err() != nil {
+			break
+		}
+		switch {
+		case err != nil:
+			a.Sleep(ctx, a.ErrorPause)
+		case a.pause > 0:
+			a.Sleep(ctx, a.pause)
 		}
 	}
 	return nil
@@ -191,7 +256,12 @@ func (a *Agent) cycle(ctx context.Context) error {
 	if a.disabled() {
 		agentState = "disabled"
 	}
+	a.pause = 0
+	claimStart := a.Now()
 	cmds, err := a.API.Claim(ctx, agentState)
+	if err == nil {
+		a.pause = a.paceAfter(a.Now().Sub(claimStart), len(cmds))
+	}
 	switch {
 	case errors.Is(err, client.ErrRevoked):
 		return a.purge()

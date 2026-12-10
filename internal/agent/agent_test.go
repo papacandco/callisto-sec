@@ -88,6 +88,7 @@ type result struct {
 
 type fakeAPI struct {
 	mu        sync.Mutex
+	onClaim   func(n int) // called on each claim (1-based), e.g. to move a fake clock
 	claims    [][]client.Claimed
 	claimErr  error
 	results   []result
@@ -102,6 +103,9 @@ func (f *fakeAPI) Claim(_ context.Context, _ string) ([]client.Claimed, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.claimN++
+	if f.onClaim != nil {
+		f.onClaim(f.claimN)
+	}
 	if f.claimErr != nil {
 		return nil, f.claimErr
 	}
