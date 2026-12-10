@@ -1,0 +1,12 @@
+# gitleaks reads this file from the repository root (ci.yml, "gitleaks").
+# The default rules stay on; only synthetic test values are allowed, each by
+# its exact value, never by path.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "synthetic test credentials"
+regexes = [
+  # internal/client/client_test.go testCredential: the hex counter, never issued.
+  '''^csh_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff$''',
+]
