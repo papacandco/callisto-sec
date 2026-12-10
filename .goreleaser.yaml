@@ -1,0 +1,52 @@
+# goreleaser v2. Runs only from .github/workflows/release.yml on a signed tag.
+# Never add the devkeys build tag here: released binaries carry production
+# public keys only (the workflow checks the binaries for the test kid).
+version: 2
+
+project_name: callisto-sec
+
+builds:
+  - id: callisto-sec
+    main: ./cmd/callisto-sec
+    binary: callisto-sec
+    env:
+      - CGO_ENABLED=0
+      - GOTOOLCHAIN=local
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
+    mod_timestamp: "{{ .CommitTimestamp }}"
+
+archives:
+  - id: callisto-sec
+    formats:
+      - tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+      - SECURITY.md
+      - deploy/callisto-sec.service
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+sboms:
+  - artifacts: archive
+
+changelog:
+  use: git
+  sort: asc
+
+release:
+  # Published by the workflow once install.sh, the cosign signature and the
+  # provenance attestation are attached.
+  draft: true
+  replace_existing_draft: true

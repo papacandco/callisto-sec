@@ -1,0 +1,129 @@
+name: release
+
+# Publishes vX.Y.Z from a SIGNED annotated tag only:
+#   archives (linux amd64/arm64), checksums.txt, its keyless cosign signature
+#   (checksums.txt.sig + checksums.txt.pem), SBOMs, a build provenance
+#   attestation, and an install.sh carrying the version and the archives'
+#   SHA-256. The SHA-256 of install.sh goes into the release notes; callisto-app
+#   pins it (App\Services\Security\CallistoSecRelease).
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  GOTOOLCHAIN: local
+  CGO_ENABLED: "0"
+  GOFLAGS: -mod=readonly
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # the GitHub release
+      id-token: write # keyless cosign and provenance
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: refuse a tag that is not signed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=$(git rev-parse "refs/tags/${GITHUB_REF_NAME}")
+          if [ "$(git cat-file -t "$sha")" != "tag" ]; then
+            echo "lightweight tag refused: push a signed annotated tag"; exit 1
+          fi
+          verified=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${sha}" --jq .verification.verified)
+          if [ "$verified" != "true" ]; then
+            echo "tag signature not verified by GitHub: refused"; exit 1
+          fi
+          case "${GITHUB_REF_NAME}" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "tag must be vX.Y.Z"; exit 1 ;;
+          esac
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: tests
+        run: |
+          go vet ./...
+          go test ./...
+          go test -tags devkeys ./...
+
+      - name: production keys only
+        run: CALLISTO_SEC_RELEASE=1 go test ./internal/verify/ -run TestProductionKeysOnly -v
+
+      - uses: sigstore/cosign-installer@v3
+        with:
+          cosign-release: v2.4.1
+
+      - uses: anchore/sbom-action/download-syft@v0
+
+      - uses: goreleaser/goreleaser-action@v6
+        with:
+          distribution: goreleaser
+          version: "~> v2"
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+      - name: no test key in the released binaries
+        run: |
+          found=0
+          for b in dist/*/callisto-sec; do
+            if grep -a -q 'csk-test-1' "$b"; then echo "$b contains the test kid"; found=1; fi
+          done
+          [ "$found" -eq 0 ]
+
+      - name: write the version and the SHA-256 into install.sh
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          a=$(sha256sum "dist/callisto-sec_${v}_linux_amd64.tar.gz" | cut -d' ' -f1)
+          r=$(sha256sum "dist/callisto-sec_${v}_linux_arm64.tar.gz" | cut -d' ' -f1)
+          mkdir -p out
+          sed -e "s/__VERSION__/${v}/" -e "s/__SHA256_AMD64__/${a}/" -e "s/__SHA256_ARM64__/${r}/" install.sh > out/install.sh
+          if grep -q '__VERSION__\|__SHA256_AMD64__\|__SHA256_ARM64__' out/install.sh; then echo "placeholder left"; exit 1; fi
+          sha256sum out/install.sh | cut -d' ' -f1 > out/install.sh.sha256
+
+      - name: sign checksums.txt (keyless)
+        run: |
+          cosign sign-blob --yes \
+            --output-signature dist/checksums.txt.sig \
+            --output-certificate dist/checksums.txt.pem \
+            dist/checksums.txt
+
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            out/install.sh
+
+      - name: attach install.sh and the signature, then publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${GITHUB_REF_NAME}" out/install.sh dist/checksums.txt.sig dist/checksums.txt.pem --clobber
+          sum=$(cat out/install.sh.sha256)
+          gh release view "${GITHUB_REF_NAME}" --json body --jq .body > out/notes.md
+          {
+            echo
+            echo "## Install"
+            echo
+            echo '```'
+            echo "curl -fsSLO https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/install.sh"
+            echo "echo \"${sum}  install.sh\" | sha256sum -c - && sudo sh install.sh --enroll CSE-..."
+            echo '```'
+            echo
+            echo "SHA-256 of install.sh: \`${sum}\`"
+          } >> out/notes.md
+          gh release edit "${GITHUB_REF_NAME}" --notes-file out/notes.md --draft=false

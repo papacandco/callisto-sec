@@ -1,0 +1,41 @@
+# callisto-sec: the Callisto remote IP blocking agent.
+# It can only block or unblock one IP address for a bounded time, on a
+# command signed by Callisto, in its own table (table inet callisto_sec).
+# https://github.com/papacandco/callisto-sec
+[Unit]
+Description=Callisto remote IP blocking agent (callisto-sec)
+Documentation=https://github.com/papacandco/callisto-sec
+Wants=network-online.target
+After=network-online.target nftables.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/callisto-sec run
+User=callisto-sec
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+StateDirectory=callisto-sec
+StateDirectoryMode=0700
+ReadOnlyPaths=/etc/callisto-sec
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+MemoryDenyWriteExecute=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+Restart=always
+RestartSec=10
+RestartPreventExitStatus=78
+
+[Install]
+WantedBy=multi-user.target

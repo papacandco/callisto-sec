@@ -50,6 +50,9 @@ jobs:
         with:
           args: detect --source . --redact --verbose
 
+      - name: shellcheck
+        run: shellcheck -s sh install.sh
+
       - name: tests
         run: |
           go test ./...
