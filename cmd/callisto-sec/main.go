@@ -61,7 +61,7 @@ var deps = struct {
 	hostname    func() (string, error)
 	newFirewall func() (nft.Firewall, error)
 	newAPI      func(endpoint, credential, version string) (client.API, error)
-	enroll      func(ctx context.Context, endpoint, code, hostName, version string) (uuid.UUID, string, error)
+	enroll      func(ctx context.Context, endpoint, code, hostName, version string) (client.Enrollment, error)
 	lookupIDs   func(name string) (uid, gid int, err error)
 	chown       func(path string, uid, gid int) error
 }{
@@ -148,10 +148,14 @@ func requireRoot(sub string, stderr io.Writer) bool {
 }
 
 // credentialFile is /var/lib/callisto-sec/credential: the host identity
-// and its secret. It is never printed.
+// and its secret. It is never printed. OrganizationID is the organization
+// secd returned at enrollment, pinned from then on; Nil when the enroll
+// response did not carry it, in which case the agent pins the organization
+// of its first verified command (trust on first use, fallback only).
 type credentialFile struct {
-	HostID     uuid.UUID `json:"host_id"`
-	Credential string    `json:"credential"`
+	HostID         uuid.UUID `json:"host_id"`
+	OrganizationID uuid.UUID `json:"organization_id"`
+	Credential     string    `json:"credential"`
 }
 
 var credentialPattern = regexp.MustCompile(`^csh_[0-9a-f]{64}$`)
@@ -261,6 +265,7 @@ func cmdRun(stderr io.Writer) int {
 		DisabledPath:   deps.paths.Disabled,
 		Cfg:            cfg,
 		HostID:         cred.HostID,
+		OrganizationID: cred.OrganizationID,
 		Logger:         logger,
 		Sources:        denylist.DefaultSources(),
 	}
@@ -331,7 +336,7 @@ func cmdEnroll(args []string, stdout, stderr io.Writer) int {
 
 	ctx, cancel := context.WithTimeout(context.Background(), client.Timeout)
 	defer cancel()
-	hostID, credential, err := deps.enroll(ctx, cfg.Endpoint, *code, hostName, version)
+	enr, err := deps.enroll(ctx, cfg.Endpoint, *code, hostName, version)
 	switch {
 	case errors.Is(err, client.ErrInvalidCode):
 		fmt.Fprintln(stderr, "callisto-sec enroll: invalid, used or expired enrollment code; generate a new one in Callisto")
@@ -341,11 +346,14 @@ func cmdEnroll(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	if err := writeCredential(deps.paths.Credential, credentialFile{HostID: hostID, Credential: credential}); err != nil {
+	cred := credentialFile{HostID: enr.HostID, OrganizationID: enr.OrganizationID, Credential: enr.Credential}
+	if err := writeCredential(deps.paths.Credential, cred); err != nil {
 		fmt.Fprintln(stderr, "callisto-sec enroll: cannot write the credential")
 		return 1
 	}
-	if err := state.New(hostID).Save(deps.paths.State); err != nil {
+	st := state.New(enr.HostID)
+	st.OrganizationID = enr.OrganizationID
+	if err := st.Save(deps.paths.State); err != nil {
 		fmt.Fprintln(stderr, "callisto-sec enroll: cannot write the state")
 		return 1
 	}
@@ -355,7 +363,7 @@ func cmdEnroll(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 	}
-	fmt.Fprintf(stdout, "enrolled: host_id %s, host name %s\n", hostID, hostName)
+	fmt.Fprintf(stdout, "enrolled: host_id %s, host name %s\n", enr.HostID, hostName)
 	return 0
 }
 
@@ -364,6 +372,11 @@ func cmdStatus(stdout, stderr io.Writer) int {
 	switch {
 	case err == nil:
 		fmt.Fprintf(stdout, "enrolled: yes\nhost_id: %s\n", cred.HostID)
+		if cred.OrganizationID != uuid.Nil {
+			fmt.Fprintf(stdout, "organization_id: %s\n", cred.OrganizationID)
+		} else {
+			fmt.Fprintln(stdout, "organization_id: pinned by the first command")
+		}
 	case errors.Is(err, fs.ErrNotExist):
 		fmt.Fprintln(stdout, "enrolled: no")
 	case errors.Is(err, fs.ErrPermission):

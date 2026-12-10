@@ -251,24 +251,58 @@ func (c *Client) Revoke(ctx context.Context) error {
 	return c.do(ctx, http.MethodPost, "/v1/sec/revoke", nil, nil)
 }
 
+// Enrollment is the host identity secd hands out once.
+type Enrollment struct {
+	HostID uuid.UUID
+	// OrganizationID is the organization the host enrolled into. uuid.Nil
+	// when the response does not carry it (older gateway): the agent then
+	// pins the organization of its first verified command.
+	OrganizationID uuid.UUID
+	Credential     string
+}
+
+// strictUUID accepts only the lowercase hyphenated form of a non-nil UUID.
+func strictUUID(s string) (uuid.UUID, bool) {
+	id, err := uuid.Parse(s)
+	if err != nil || id == uuid.Nil || id.String() != s {
+		return uuid.Nil, false
+	}
+	return id, true
+}
+
 // Enroll trades a one-time enrollment code for a host identity. The code is
 // never put in an error or a log.
-func Enroll(ctx context.Context, endpoint, code, hostName, version string) (uuid.UUID, string, error) {
+func Enroll(ctx context.Context, endpoint, code, hostName, version string) (Enrollment, error) {
 	base, err := baseURL(endpoint)
 	if err != nil {
-		return uuid.Nil, "", err
+		return Enrollment{}, err
 	}
 	v := AgentVersion(version)
 	var out struct {
-		HostID     uuid.UUID `json:"host_id"`
-		Credential string    `json:"credential"`
+		HostID         string          `json:"host_id"`
+		Credential     string          `json:"credential"`
+		OrganizationID json.RawMessage `json:"organization_id"`
 	}
 	body := map[string]any{"code": code, "host_name": hostName, "agent_version": v}
 	if err := do(ctx, newHTTPClient(), http.MethodPost, base+"/v1/sec/enroll", v, "", body, &out); err != nil {
-		return uuid.Nil, "", err
+		return Enrollment{}, err
 	}
-	if out.HostID == uuid.Nil || !credentialPattern.MatchString(out.Credential) {
-		return uuid.Nil, "", fmt.Errorf("%w: malformed enrollment response", ErrUnavailable)
+	malformed := fmt.Errorf("%w: malformed enrollment response", ErrUnavailable)
+	hostID, ok := strictUUID(out.HostID)
+	if !ok || !credentialPattern.MatchString(out.Credential) {
+		return Enrollment{}, malformed
 	}
-	return out.HostID, out.Credential, nil
+	e := Enrollment{HostID: hostID, Credential: out.Credential}
+	if out.OrganizationID != nil { // present: must be a strict UUID (null refused too)
+		var s string
+		if err := json.Unmarshal(out.OrganizationID, &s); err != nil {
+			return Enrollment{}, malformed
+		}
+		org, ok := strictUUID(s)
+		if !ok {
+			return Enrollment{}, malformed
+		}
+		e.OrganizationID = org
+	}
+	return e, nil
 }

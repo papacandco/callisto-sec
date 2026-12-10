@@ -61,12 +61,15 @@ type env struct {
 	api        *fakeAPI
 	enrollCode string
 	newHost    uuid.UUID
+	newOrg     uuid.UUID
 	chowned    []string
 }
 
 func setup(t *testing.T) *env {
 	t.Helper()
-	e := &env{dir: t.TempDir(), fw: &fakeFW{exists: true}, api: &fakeAPI{}, newHost: uuid.MustParse("77777777-7777-4777-8777-777777777777")}
+	e := &env{dir: t.TempDir(), fw: &fakeFW{exists: true}, api: &fakeAPI{},
+		newHost: uuid.MustParse("77777777-7777-4777-8777-777777777777"),
+		newOrg:  uuid.MustParse("22222222-2222-4222-8222-222222222222")}
 	saved := deps
 	t.Cleanup(func() { deps = saved })
 	deps.paths = paths{
@@ -80,9 +83,9 @@ func setup(t *testing.T) *env {
 	deps.hostname = func() (string, error) { return "web-1", nil }
 	deps.newFirewall = func() (nft.Firewall, error) { return e.fw, nil }
 	deps.newAPI = func(string, string, string) (client.API, error) { return e.api, nil }
-	deps.enroll = func(_ context.Context, _, code, host, _ string) (uuid.UUID, string, error) {
+	deps.enroll = func(_ context.Context, _, code, host, _ string) (client.Enrollment, error) {
 		e.enrollCode = code
-		return e.newHost, testCred, nil
+		return client.Enrollment{HostID: e.newHost, OrganizationID: e.newOrg, Credential: testCred}, nil
 	}
 	deps.lookupIDs = func(string) (int, int, error) { return 990, 990, nil }
 	deps.chown = func(p string, _, _ int) error { e.chowned = append(e.chowned, p); return nil }
@@ -126,7 +129,7 @@ func TestEnrollReadsTheCodeFromEnvAndNeverPrintsIt(t *testing.T) {
 		t.Fatalf("secret printed: %s", out)
 	}
 	cred, err := readCredential(deps.paths.Credential)
-	if err != nil || cred.HostID != e.newHost || cred.Credential != testCred {
+	if err != nil || cred.HostID != e.newHost || cred.Credential != testCred || cred.OrganizationID != e.newOrg {
 		t.Fatalf("credential %+v %v", cred, err)
 	}
 	info, err := os.Stat(deps.paths.Credential)
@@ -134,7 +137,7 @@ func TestEnrollReadsTheCodeFromEnvAndNeverPrintsIt(t *testing.T) {
 		t.Fatalf("credential mode %v %v", info.Mode(), err)
 	}
 	st, err := state.Load(deps.paths.State)
-	if err != nil || st.HostID != e.newHost {
+	if err != nil || st.HostID != e.newHost || st.OrganizationID != e.newOrg {
 		t.Fatalf("state %+v %v", st, err)
 	}
 	if len(e.chowned) < 2 {
@@ -152,6 +155,38 @@ func TestEnrollReadsTheCodeFromEnvAndNeverPrintsIt(t *testing.T) {
 	}
 }
 
+// TestEnrollWithoutOrganizationFallsBack: an enroll response without
+// organization_id leaves it unknown in the credential and the state; the
+// agent then pins the organization of its first verified command.
+func TestEnrollWithoutOrganizationFallsBack(t *testing.T) {
+	e := setup(t)
+	e.newOrg = uuid.Nil
+	if code, out := e.run("enroll", "--code", testCode); code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	cred, err := readCredential(deps.paths.Credential)
+	if err != nil || cred.HostID != e.newHost || cred.OrganizationID != uuid.Nil {
+		t.Fatalf("credential %+v %v", cred, err)
+	}
+	st, err := state.Load(deps.paths.State)
+	if err != nil || st.OrganizationID != uuid.Nil {
+		t.Fatalf("state %+v %v", st, err)
+	}
+	if code, out := e.run("status"); code != 0 || !strings.Contains(out, "organization_id: pinned by the first command") {
+		t.Fatalf("status: %d %s", code, out)
+	}
+}
+
+func TestStatusShowsThePinnedOrganization(t *testing.T) {
+	e := setup(t)
+	if code, out := e.run("enroll", "--code", testCode); code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	if code, out := e.run("status"); code != 0 || !strings.Contains(out, "organization_id: "+e.newOrg.String()) {
+		t.Fatalf("status: %d %s", code, out)
+	}
+}
+
 func TestEnrollRefusesWithoutRoot(t *testing.T) {
 	e := setup(t)
 	deps.geteuid = func() int { return 1000 }
@@ -164,8 +199,8 @@ func TestEnrollRefusesWithoutRoot(t *testing.T) {
 
 func TestEnrollInvalidCode(t *testing.T) {
 	e := setup(t)
-	deps.enroll = func(context.Context, string, string, string, string) (uuid.UUID, string, error) {
-		return uuid.Nil, "", client.ErrInvalidCode
+	deps.enroll = func(context.Context, string, string, string, string) (client.Enrollment, error) {
+		return client.Enrollment{}, client.ErrInvalidCode
 	}
 	code, out := e.run("enroll", "--code", testCode)
 	if code != 1 || strings.Contains(out, testCode) {

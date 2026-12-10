@@ -400,6 +400,80 @@ func TestWrongOrganizationIsRefused(t *testing.T) {
 	}
 }
 
+// newPinnedAgent is an agent whose organization came with the enroll
+// response (credential file), as with a current gateway.
+func newPinnedAgent(t *testing.T, api *fakeAPI, fw *fakeFW, org uuid.UUID, statePath string) *Agent {
+	t.Helper()
+	dir := t.TempDir()
+	if statePath == "" {
+		statePath = filepath.Join(dir, "state.json")
+	}
+	clk := &clock{now: t0.Add(time.Minute)}
+	a := &Agent{
+		API: api, FW: fw,
+		StatePath:      statePath,
+		CredentialPath: filepath.Join(dir, "credential"),
+		DisabledPath:   filepath.Join(dir, "disabled"),
+		Cfg:            config.Defaults(),
+		HostID:         hostID,
+		OrganizationID: org,
+		Now:            clk.Now,
+		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Resolve:        func(context.Context) ([]netip.Addr, error) { return nil, nil },
+		ErrorPause:     time.Nanosecond,
+	}
+	if err := a.start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+func TestPinnedOrganizationRefusesEvenTheFirstCommand(t *testing.T) {
+	s := signer{t, testKey(t)}
+	// Pinned at enrolment to otherOr: a validly signed command for orgID,
+	// arriving first, must not be trusted.
+	c := s.block(target, 3600)
+	ok := s.command(uuid.New(), otherOr, verify.ActionBlock, netip.MustParseAddr("203.0.113.9"), 3600, t0)
+	api := &fakeAPI{claims: [][]client.Claimed{{c, ok}}}
+	fw := newFW()
+	a := newPinnedAgent(t, api, fw, otherOr, "")
+	if err := a.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if api.results[0].status != "failed" || api.results[0].output != "rejected:wrong_organization" {
+		t.Fatalf("first command: %+v", api.results[0])
+	}
+	if api.results[1].output != "applied" {
+		t.Fatalf("second command: %+v", api.results[1])
+	}
+	if len(fw.blocks) != 1 || fw.blocks[0] != netip.MustParseAddr("203.0.113.9") {
+		t.Fatalf("blocks %v", fw.blocks)
+	}
+	if st := loadState(t, a); st.OrganizationID != otherOr {
+		t.Fatalf("state organization %v", st.OrganizationID)
+	}
+}
+
+func TestStateOfAnotherOrganizationIsDiscarded(t *testing.T) {
+	s := signer{t, testKey(t)}
+	api := &fakeAPI{claims: [][]client.Claimed{{s.block(target, 86400)}}}
+	fw := newFW()
+	a, _ := newAgent(t, api, fw) // trust on first use pins orgID
+	if err := a.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// The credential now says otherOr: the stored blocks of orgID are not
+	// put back, and the state is pinned to the credential's organization.
+	fw2 := newFW()
+	b := newPinnedAgent(t, &fakeAPI{}, fw2, otherOr, a.StatePath)
+	if len(fw2.blocks) != 0 {
+		t.Fatalf("blocks of another organization reapplied: %v", fw2.blocks)
+	}
+	if b.st.OrganizationID != otherOr || len(b.st.Blocks) != 0 {
+		t.Fatalf("state %+v", b.st)
+	}
+}
+
 func TestCommandIDMustMatchTheClaim(t *testing.T) {
 	s := signer{t, testKey(t)}
 	c := s.block(target, 3600)

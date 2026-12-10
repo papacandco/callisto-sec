@@ -65,9 +65,13 @@ type Agent struct {
 	StatePath, CredentialPath, DisabledPath string
 	Cfg                                     config.Config
 	HostID                                  uuid.UUID
-	Now                                     func() time.Time
-	Logger                                  *slog.Logger
-	Sources                                 denylist.Sources
+	// OrganizationID is the organization from the enroll response (credential
+	// file). uuid.Nil when the gateway did not send it: the first verified
+	// command then pins it (trust on first use, fallback only).
+	OrganizationID uuid.UUID
+	Now            func() time.Time
+	Logger         *slog.Logger
+	Sources        denylist.Sources
 	// Resolve returns the current addresses of the endpoint; nil uses DNS.
 	Resolve func(ctx context.Context) ([]netip.Addr, error)
 	// ErrorPause is the wait after a failed claim; 0 means DefaultErrorPause.
@@ -133,6 +137,14 @@ func (a *Agent) start(ctx context.Context) error {
 			a.Logger.Warn("state file belongs to another host identity, starting from an empty state")
 		}
 		st = state.New(a.HostID)
+	}
+	if a.OrganizationID != uuid.Nil {
+		// The enroll response is the authority on the organization.
+		if st.OrganizationID != uuid.Nil && st.OrganizationID != a.OrganizationID {
+			a.Logger.Warn("state file pinned to another organization than the enrollment, starting from an empty state")
+			st = state.New(a.HostID)
+		}
+		st.OrganizationID = a.OrganizationID
 	}
 	a.st = st
 	now := a.Now()

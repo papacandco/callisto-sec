@@ -193,26 +193,59 @@ func TestEnroll(t *testing.T) {
 	httpClient = srv.Client()
 	t.Cleanup(func() { httpClient = nil })
 
-	id, cred, err := Enroll(context.Background(), srv.URL, "CSE-0123456789ABCDEFGHJKMNPQRS", "web-1", "dev")
-	if err != nil || id != host || cred != testCredential {
-		t.Fatalf("got %v %q %v", id, cred, err)
+	got, err := Enroll(context.Background(), srv.URL, "CSE-0123456789ABCDEFGHJKMNPQRS", "web-1", "dev")
+	if err != nil || got.HostID != host || got.Credential != testCredential || got.OrganizationID != uuid.Nil {
+		t.Fatalf("got %+v %v", got, err)
 	}
 	if body["host_name"] != "web-1" || body["agent_version"] != "0.0.0-dev" {
 		t.Fatalf("body %v", body)
 	}
-	if _, _, err := Enroll(context.Background(), srv.URL, "CSE-BAD", "web-1", "1.0.0"); !errors.Is(err, ErrInvalidCode) {
+	if _, err := Enroll(context.Background(), srv.URL, "CSE-BAD", "web-1", "1.0.0"); !errors.Is(err, ErrInvalidCode) {
 		t.Fatalf("bad code: %v", err)
-	}
-	if strings.Contains(fmtErr(Enroll(context.Background(), srv.URL, "CSE-BAD", "web-1", "1.0.0")), "CSE-") {
+	} else if strings.Contains(err.Error(), "CSE-") {
 		t.Fatal("the enrollment code leaked into an error")
 	}
 }
 
-func fmtErr(_ uuid.UUID, _ string, err error) string {
-	if err == nil {
-		return ""
+// TestEnrollOrganization: the organization comes with the enroll response
+// (strict UUID); a response without it falls back to trust on first use.
+func TestEnrollOrganization(t *testing.T) {
+	host := uuid.MustParse("33333333-3333-4333-8333-333333333333")
+	org := uuid.MustParse("22222222-2222-4222-8222-222222222222")
+	var reply string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		_, _ = io.WriteString(w, reply)
+	}))
+	t.Cleanup(srv.Close)
+	httpClient = srv.Client()
+	t.Cleanup(func() { httpClient = nil })
+	base := `"host_id":"` + host.String() + `","credential":"` + testCredential + `"`
+
+	reply = `{` + base + `,"organization_id":"` + org.String() + `"}`
+	got, err := Enroll(context.Background(), srv.URL, "CSE-0123456789ABCDEFGHJKMNPQRS", "web-1", "1.0.0")
+	if err != nil || got.OrganizationID != org || got.HostID != host {
+		t.Fatalf("with the field: %+v %v", got, err)
 	}
-	return err.Error()
+
+	reply = `{` + base + `}`
+	got, err = Enroll(context.Background(), srv.URL, "CSE-0123456789ABCDEFGHJKMNPQRS", "web-1", "1.0.0")
+	if err != nil || got.OrganizationID != uuid.Nil {
+		t.Fatalf("without the field: %+v %v", got, err)
+	}
+
+	for _, bad := range []string{
+		`"22222222-2222-4222-8222-22222222222A"`,   // not lowercase
+		`"{22222222-2222-4222-8222-222222222222}"`, // braces
+		`"22222222222242228222222222222222"`,       // no hyphens
+		`"00000000-0000-0000-0000-000000000000"`,   // nil
+		`""`, `null`, `5`,
+	} {
+		reply = `{` + base + `,"organization_id":` + bad + `}`
+		if got, err := Enroll(context.Background(), srv.URL, "CSE-0123456789ABCDEFGHJKMNPQRS", "web-1", "1.0.0"); !errors.Is(err, ErrUnavailable) {
+			t.Errorf("organization_id %s accepted: %+v %v", bad, got, err)
+		}
+	}
 }
 
 func TestNewRefusesPlainHTTP(t *testing.T) {
