@@ -1,0 +1,291 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/papacandco/callisto-sec/internal/client"
+	"github.com/papacandco/callisto-sec/internal/nft"
+	"github.com/papacandco/callisto-sec/internal/state"
+)
+
+const (
+	testCode = "CSE-0123456789ABCDEFGHJKMNPQRS"
+	testCred = "csh_00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+)
+
+type fakeFW struct {
+	exists  bool
+	deletes int
+}
+
+func (f *fakeFW) Ensure() error                             { f.exists = true; return nil }
+func (f *fakeFW) Exists() (bool, error)                     { return f.exists, nil }
+func (f *fakeFW) Block(netip.Addr, time.Duration) error     { return nil }
+func (f *fakeFW) Unblock(netip.Addr) (bool, error)          { return false, nil }
+func (f *fakeFW) Management() ([]netip.Prefix, bool, error) { return nil, false, nil }
+func (f *fakeFW) Delete() error {
+	f.deletes++
+	f.exists = false
+	return nil
+}
+
+type fakeAPI struct {
+	revokeErr error
+	revokes   int
+}
+
+func (f *fakeAPI) Claim(context.Context, string) ([]client.Claimed, error) { return nil, nil }
+func (f *fakeAPI) Result(context.Context, uuid.UUID, uuid.UUID, string, int, string) error {
+	return nil
+}
+func (f *fakeAPI) Blocks(context.Context) ([]uuid.UUID, error) { return nil, nil }
+func (f *fakeAPI) Revoke(context.Context) error {
+	f.revokes++
+	return f.revokeErr
+}
+
+type env struct {
+	dir        string
+	fw         *fakeFW
+	api        *fakeAPI
+	enrollCode string
+	newHost    uuid.UUID
+	chowned    []string
+}
+
+func setup(t *testing.T) *env {
+	t.Helper()
+	e := &env{dir: t.TempDir(), fw: &fakeFW{exists: true}, api: &fakeAPI{}, newHost: uuid.MustParse("77777777-7777-4777-8777-777777777777")}
+	saved := deps
+	t.Cleanup(func() { deps = saved })
+	deps.paths = paths{
+		Config:     filepath.Join(e.dir, "etc", "config.toml"),
+		Disabled:   filepath.Join(e.dir, "etc", "disabled"),
+		Credential: filepath.Join(e.dir, "lib", "credential"),
+		State:      filepath.Join(e.dir, "lib", "state.json"),
+	}
+	deps.geteuid = func() int { return 0 }
+	deps.getenv = func(string) string { return "" }
+	deps.hostname = func() (string, error) { return "web-1", nil }
+	deps.newFirewall = func() (nft.Firewall, error) { return e.fw, nil }
+	deps.newAPI = func(string, string, string) (client.API, error) { return e.api, nil }
+	deps.enroll = func(_ context.Context, _, code, host, _ string) (uuid.UUID, string, error) {
+		e.enrollCode = code
+		return e.newHost, testCred, nil
+	}
+	deps.lookupIDs = func(string) (int, int, error) { return 990, 990, nil }
+	deps.chown = func(p string, _, _ int) error { e.chowned = append(e.chowned, p); return nil }
+	return e
+}
+
+func (e *env) run(args ...string) (int, string) {
+	var out, errOut bytes.Buffer
+	code := run(args, &out, &errOut)
+	return code, out.String() + errOut.String()
+}
+
+func (e *env) enrolled(t *testing.T, host uuid.UUID) {
+	t.Helper()
+	if err := writeCredential(deps.paths.Credential, credentialFile{HostID: host, Credential: testCred}); err != nil {
+		t.Fatal(err)
+	}
+	st := state.New(host)
+	st.Blocks[uuid.New()] = state.Block{IP: netip.MustParseAddr("203.0.113.7"), Until: time.Now().Add(time.Hour)}
+	if err := st.Save(deps.paths.State); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEnrollReadsTheCodeFromEnvAndNeverPrintsIt(t *testing.T) {
+	e := setup(t)
+	deps.getenv = func(k string) string {
+		if k == "CALLISTO_SEC_ENROLL" {
+			return testCode
+		}
+		return ""
+	}
+	code, out := e.run("enroll")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	if e.enrollCode != testCode {
+		t.Fatalf("code sent %q", e.enrollCode)
+	}
+	if strings.Contains(out, testCode) || strings.Contains(out, "CSE-") || strings.Contains(out, testCred) {
+		t.Fatalf("secret printed: %s", out)
+	}
+	cred, err := readCredential(deps.paths.Credential)
+	if err != nil || cred.HostID != e.newHost || cred.Credential != testCred {
+		t.Fatalf("credential %+v %v", cred, err)
+	}
+	info, err := os.Stat(deps.paths.Credential)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("credential mode %v %v", info.Mode(), err)
+	}
+	st, err := state.Load(deps.paths.State)
+	if err != nil || st.HostID != e.newHost {
+		t.Fatalf("state %+v %v", st, err)
+	}
+	if len(e.chowned) < 2 {
+		t.Fatalf("files not given to callisto-sec: %v", e.chowned)
+	}
+
+	// The flag wins over the environment, and a missing code is a usage error.
+	e2 := setup(t)
+	if code, out := e2.run("enroll", "--code", testCode); code != 0 || strings.Contains(out, testCode) {
+		t.Fatalf("flag: %d %s", code, out)
+	}
+	e3 := setup(t)
+	if code, _ := e3.run("enroll"); code != 2 {
+		t.Fatalf("no code: exit %d", code)
+	}
+}
+
+func TestEnrollRefusesWithoutRoot(t *testing.T) {
+	e := setup(t)
+	deps.geteuid = func() int { return 1000 }
+	for _, sub := range []string{"enroll", "disable", "enable", "uninstall"} {
+		if code, _ := e.run(sub, "--code", testCode); code != 1 {
+			t.Errorf("%s as non-root: exit %d", sub, code)
+		}
+	}
+}
+
+func TestEnrollInvalidCode(t *testing.T) {
+	e := setup(t)
+	deps.enroll = func(context.Context, string, string, string, string) (uuid.UUID, string, error) {
+		return uuid.Nil, "", client.ErrInvalidCode
+	}
+	code, out := e.run("enroll", "--code", testCode)
+	if code != 1 || strings.Contains(out, testCode) {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	if _, err := os.Stat(deps.paths.Credential); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("credential written after a refused enrollment")
+	}
+}
+
+func TestEnrollOnAnEnrolledMachineStartsFromScratch(t *testing.T) {
+	e := setup(t)
+	old := uuid.MustParse("33333333-3333-4333-8333-333333333333")
+	e.enrolled(t, old)
+	if code, out := e.run("enroll", "--code", testCode); code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	if e.fw.deletes != 1 {
+		t.Fatalf("table not removed (%d)", e.fw.deletes)
+	}
+	st, err := state.Load(deps.paths.State)
+	if err != nil || st.HostID != e.newHost || len(st.Blocks) != 0 {
+		t.Fatalf("state %+v %v", st, err)
+	}
+}
+
+func TestStatusNeverPrintsTheCredential(t *testing.T) {
+	e := setup(t)
+	host := uuid.MustParse("33333333-3333-4333-8333-333333333333")
+	e.enrolled(t, host)
+	code, out := e.run("status")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	if strings.Contains(out, "csh_") || strings.Contains(out, testCred[4:20]) {
+		t.Fatalf("credential printed: %s", out)
+	}
+	for _, want := range []string{"enrolled: yes", host.String(), "disabled: no", "active blocks: 1", "table: present"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	e2 := setup(t)
+	if code, out := e2.run("status"); code != 0 || !strings.Contains(out, "enrolled: no") {
+		t.Fatalf("not enrolled: %d %s", code, out)
+	}
+}
+
+func TestDisableRemovesTheTable(t *testing.T) {
+	e := setup(t)
+	if code, out := e.run("disable"); code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	if e.fw.deletes != 1 {
+		t.Fatal("table not removed")
+	}
+	if _, err := os.Stat(deps.paths.Disabled); err != nil {
+		t.Fatal("flag not written")
+	}
+	if code, out := e.run("enable"); code != 0 {
+		t.Fatalf("enable: exit %d: %s", code, out)
+	}
+	if _, err := os.Stat(deps.paths.Disabled); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("flag not removed")
+	}
+	if code, _ := e.run("enable"); code != 0 {
+		t.Fatal("enable twice must succeed")
+	}
+}
+
+func TestUninstallSurvivesAnUnreachableServer(t *testing.T) {
+	e := setup(t)
+	e.enrolled(t, uuid.MustParse("33333333-3333-4333-8333-333333333333"))
+	e.api.revokeErr = client.ErrUnavailable
+	code, out := e.run("uninstall")
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	if e.fw.deletes != 1 || e.api.revokes != 1 {
+		t.Fatalf("deletes %d revokes %d", e.fw.deletes, e.api.revokes)
+	}
+	for _, p := range []string{deps.paths.Credential, deps.paths.State} {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s still present", p)
+		}
+	}
+	if _, err := os.Stat(deps.paths.Disabled); err != nil {
+		t.Fatal("disabled flag not written")
+	}
+}
+
+func TestRunNeedsEnrollment(t *testing.T) {
+	e := setup(t)
+	if code, _ := e.run("run"); code != 1 {
+		t.Fatalf("exit %d", code)
+	}
+}
+
+func TestUnknownSubcommandExits2(t *testing.T) {
+	e := setup(t)
+	for _, args := range [][]string{{}, {"exec"}, {"shell", "ls"}, {"version", "extra"}} {
+		if code, _ := e.run(args...); code != 2 {
+			t.Errorf("%v: exit %d", args, code)
+		}
+	}
+	if code, out := e.run("version"); code != 0 || !strings.HasPrefix(out, "callisto-sec ") {
+		t.Fatalf("version: %d %q", code, out)
+	}
+}
+
+func TestCredentialFileShape(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "credential")
+	if err := os.WriteFile(path, []byte(`{"host_id":"x","credential":"pk_1"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readCredential(path); err == nil {
+		t.Fatal("malformed credential file accepted")
+	}
+	var c credentialFile
+	if err := json.Unmarshal([]byte(`{"host_id":"33333333-3333-4333-8333-333333333333","credential":"`+testCred+`"}`), &c); err != nil {
+		t.Fatal(err)
+	}
+}
