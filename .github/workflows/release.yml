@@ -47,6 +47,9 @@ jobs:
             v[0-9]*.[0-9]*.[0-9]*) ;;
             *) echo "tag must be vX.Y.Z"; exit 1 ;;
           esac
+          # actions/checkout rewrites the pushed tag as a lightweight one
+          # (actions/checkout#290): fetch the real tag object before judging it.
+          git fetch --force --no-tags origin "+refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
           tag_obj=$(git rev-parse "refs/tags/${GITHUB_REF_NAME}")
           if [ "$(git cat-file -t "$tag_obj")" != "tag" ]; then
             echo "lightweight tag refused: push a signed annotated tag"; exit 1
