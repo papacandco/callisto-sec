@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 )
@@ -245,6 +246,45 @@ func TestEnrollOrganization(t *testing.T) {
 		reply = `{` + base + `,"organization_id":` + bad + `}`
 		if got, err := Enroll(context.Background(), srv.URL, "CSE-0123456789ABCDEFGHJKMNPQRS", "web-1", "1.0.0"); !errors.Is(err, ErrUnavailable) {
 			t.Errorf("organization_id %s accepted: %+v %v", bad, got, err)
+		}
+	}
+}
+
+// TestTooManyRequestsCarriesRetryAfter: a 429 is ErrUnavailable with the
+// server's Retry-After (seconds or HTTP date); absent, unreadable or past
+// is HasRetryAfter false.
+func TestTooManyRequestsCarriesRetryAfter(t *testing.T) {
+	var header string
+	c, _ := newTestClient(t, func(w http.ResponseWriter, _ *http.Request) {
+		if header != "" {
+			w.Header().Set("Retry-After", header)
+		}
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	future := time.Now().Add(42 * time.Second).UTC().Format(http.TimeFormat)
+	for _, tc := range []struct {
+		header   string
+		has      bool
+		min, max time.Duration
+	}{
+		{"7", true, 7 * time.Second, 7 * time.Second},
+		{"0", true, 0, 0},
+		{"", false, 0, 0},
+		{"soon", false, 0, 0},
+		{"-5", false, 0, 0},
+		{"7.5", false, 0, 0},
+		{"99999999999999999999", true, MaxRetryAfterHeader, MaxRetryAfterHeader},
+		{future, true, 40 * time.Second, 43 * time.Second},
+		{"Mon, 01 Jan 2001 00:00:00 GMT", false, 0, 0},
+	} {
+		header = tc.header
+		_, err := c.Claim(context.Background(), "active")
+		var rl *RateLimitedError
+		if !errors.Is(err, ErrUnavailable) || !errors.As(err, &rl) {
+			t.Fatalf("Retry-After %q: %v", tc.header, err)
+		}
+		if rl.HasRetryAfter != tc.has || rl.RetryAfter < tc.min || rl.RetryAfter > tc.max {
+			t.Errorf("Retry-After %q: %v, want [%v, %v]", tc.header, rl.RetryAfter, tc.min, tc.max)
 		}
 	}
 }

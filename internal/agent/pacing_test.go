@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"log/slog"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -105,6 +106,74 @@ func TestLongPollOrCommandResetsTheBackoff(t *testing.T) {
 	// claims 1-3 immediate (1, 2, 4), 4 long poll (no pause), 5 immediate
 	// (1), 6 a command (no pause), 7 immediate (1).
 	if want := secs(1, 2, 4, 1, 1); !equalDurations(*sleeps, want) {
+		t.Fatalf("pauses %v, want %v", *sleeps, want)
+	}
+}
+
+// TestJunkCommandsDoNotResetPacing: a gateway answering at once with
+// commands that fail verification is an immediate empty answer; only a
+// newly verified command resets the pacing.
+func TestJunkCommandsDoNotResetPacing(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := signer{t, testKey(t)}
+	junk := func() []client.Claimed {
+		c := s.block(target, 3600)
+		c.Signature = s.block(target, 60).Signature // valid base64, wrong signature
+		return []client.Claimed{c}
+	}
+	replayed := s.block(netip.MustParseAddr("203.0.113.9"), 3600)
+	api := &fakeAPI{claims: [][]client.Claimed{
+		junk(), junk(), junk(), // 1, 2, 4
+		{s.block(netip.MustParseAddr("203.0.113.8"), 3600)}, // verified: reset
+		junk(),     // 1
+		{replayed}, // verified: reset
+		{replayed}, // a redelivery decides nothing new: 1
+		junk(),     // 2
+	}}
+	api.onClaim = func(n int) {
+		if n == 9 {
+			cancel()
+		}
+	}
+	a, _, sleeps, _ := pacedAgent(t, api)
+	if err := a.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if want := secs(1, 2, 4, 1, 1, 2); !equalDurations(*sleeps, want) {
+		t.Fatalf("pauses %v, want %v", *sleeps, want)
+	}
+}
+
+// TestRetryAfterOn429: a 429 waits its Retry-After, at least 1 s and at
+// most 60 s; any other failure keeps the 10 s error pause.
+func TestRetryAfterOn429(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errs := []error{
+		&client.RateLimitedError{RetryAfter: 5 * time.Second, HasRetryAfter: true},
+		&client.RateLimitedError{RetryAfter: 300 * time.Second, HasRetryAfter: true},
+		&client.RateLimitedError{RetryAfter: 0, HasRetryAfter: true}, // "0": not a hot loop
+		&client.RateLimitedError{RetryAfter: 1500 * time.Millisecond, HasRetryAfter: true},
+		&client.RateLimitedError{}, // 429 without Retry-After
+		client.ErrUnavailable,
+	}
+	api := &fakeAPI{}
+	api.onClaim = func(n int) {
+		if n > len(errs) {
+			cancel()
+			api.claimErr = client.ErrUnavailable
+			return
+		}
+		api.claimErr = errs[n-1]
+	}
+	a, _, sleeps, _ := pacedAgent(t, api)
+	a.ErrorPause = DefaultErrorPause
+	if err := a.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	want := []time.Duration{5 * time.Second, MaxRetryAfter, MinClaimInterval, 1500 * time.Millisecond, DefaultErrorPause, DefaultErrorPause}
+	if !equalDurations(*sleeps, want) {
 		t.Fatalf("pauses %v, want %v", *sleeps, want)
 	}
 }

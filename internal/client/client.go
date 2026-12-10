@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -184,7 +185,7 @@ func do(ctx context.Context, hc *http.Client, method, u, version, auth string, b
 	case resp.StatusCode == http.StatusConflict:
 		return ErrConflict
 	case resp.StatusCode == http.StatusTooManyRequests:
-		return fmt.Errorf("%w: too many attempts, retry later", ErrUnavailable)
+		return rateLimited(resp.Header.Get("Retry-After"), time.Now())
 	case resp.StatusCode < 200 || resp.StatusCode > 299:
 		return fmt.Errorf("%w: status %d", ErrUnavailable, resp.StatusCode)
 	}
@@ -195,6 +196,49 @@ func do(ctx context.Context, hc *http.Client, method, u, version, auth string, b
 		return fmt.Errorf("%w: malformed response", ErrUnavailable)
 	}
 	return nil
+}
+
+// MaxRetryAfterHeader bounds the Retry-After value read from a 429; the
+// agent caps the wait it actually takes far lower (agent.MaxRetryAfter).
+const MaxRetryAfterHeader = time.Hour
+
+// RateLimitedError is a 429. It is ErrUnavailable (errors.Is) and carries
+// the server's Retry-After. HasRetryAfter is false when the header is
+// absent, unreadable or a date already past.
+type RateLimitedError struct {
+	RetryAfter    time.Duration
+	HasRetryAfter bool
+}
+
+func (e *RateLimitedError) Error() string {
+	return ErrUnavailable.Error() + ": too many attempts, retry later"
+}
+
+func (e *RateLimitedError) Unwrap() error { return ErrUnavailable }
+
+// rateLimited reads Retry-After as delta-seconds or an HTTP date.
+func rateLimited(v string, now time.Time) *RateLimitedError {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return &RateLimitedError{}
+	}
+	if v[0] >= '0' && v[0] <= '9' {
+		n, err := strconv.ParseUint(v, 10, 64)
+		switch {
+		case err != nil && errors.Is(err, strconv.ErrRange) && strings.Trim(v, "0123456789") == "":
+			return &RateLimitedError{RetryAfter: MaxRetryAfterHeader, HasRetryAfter: true}
+		case err != nil:
+			return &RateLimitedError{}
+		case n > uint64(MaxRetryAfterHeader/time.Second):
+			return &RateLimitedError{RetryAfter: MaxRetryAfterHeader, HasRetryAfter: true}
+		}
+		return &RateLimitedError{RetryAfter: time.Duration(n) * time.Second, HasRetryAfter: true}
+	}
+	t, err := http.ParseTime(v)
+	if err != nil || !t.After(now) {
+		return &RateLimitedError{}
+	}
+	return &RateLimitedError{RetryAfter: min(t.Sub(now), MaxRetryAfterHeader), HasRetryAfter: true}
 }
 
 func transportReason(err error) string {

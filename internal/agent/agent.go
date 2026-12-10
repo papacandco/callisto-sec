@@ -98,10 +98,10 @@ type Agent struct {
 	lastTable, lastReconcile, lastResolve time.Time
 	saves                                 int // state writes, for the tests
 
-	// Claim pacing (see paceAfter).
-	pause, backoff time.Duration
-	immediate      int
-	lastPaceLog    time.Time
+	// Claim pacing (see paceAfter); errPause is the wait after a failed claim.
+	pause, errPause, backoff time.Duration
+	immediate                int
+	lastPaceLog              time.Time
 }
 
 // Claim pacing: a claim that comes back in less than MinClaimInterval with
@@ -114,6 +114,8 @@ const (
 	MinClaimInterval = time.Second
 	MaxClaimBackoff  = 30 * time.Second
 	PaceLogEvery     = time.Minute
+	// MaxRetryAfter caps the wait a 429's Retry-After can impose.
+	MaxRetryAfter = time.Minute
 )
 
 func (a *Agent) defaults() {
@@ -193,7 +195,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		}
 		switch {
 		case err != nil:
-			a.Sleep(ctx, a.ErrorPause)
+			a.Sleep(ctx, a.errPause)
 		case a.pause > 0:
 			a.Sleep(ctx, a.pause)
 		}
@@ -237,6 +239,7 @@ func (a *Agent) start(ctx context.Context) error {
 
 // cycle runs the periodic duties that are due, then one claim.
 func (a *Agent) cycle(ctx context.Context) error {
+	a.pause, a.errPause = 0, a.ErrorPause
 	now := a.Now()
 	if now.Sub(a.lastResolve) >= ResolveEvery {
 		a.resolve(ctx)
@@ -256,17 +259,25 @@ func (a *Agent) cycle(ctx context.Context) error {
 	if a.disabled() {
 		agentState = "disabled"
 	}
-	a.pause = 0
 	claimStart := a.Now()
 	cmds, err := a.API.Claim(ctx, agentState)
-	if err == nil {
-		a.pause = a.paceAfter(a.Now().Sub(claimStart), len(cmds))
-	}
+	took := a.Now().Sub(claimStart)
+	var limited *client.RateLimitedError
 	switch {
 	case errors.Is(err, client.ErrRevoked):
 		return a.purge()
 	case errors.Is(err, client.ErrUnauthorized):
 		a.Logger.Warn("gateway refused the host credential; keeping every block in place", "error_class", "unauthorized")
+		return err
+	case errors.As(err, &limited):
+		// Honour Retry-After, within [MinClaimInterval, MaxRetryAfter] (a
+		// "0" must not become a hot loop); without one, the error pause.
+		if limited.HasRetryAfter {
+			a.errPause = min(max(limited.RetryAfter, MinClaimInterval), MaxRetryAfter)
+		}
+		if ctx.Err() == nil {
+			a.Logger.Warn("gateway asked to slow down", "error_class", "rate_limited", "pause", a.errPause.String())
+		}
 		return err
 	case err != nil:
 		if ctx.Err() == nil {
@@ -279,11 +290,18 @@ func (a *Agent) cycle(ctx context.Context) error {
 			"error_class", "claim_overflow", "ignored", len(cmds)-MaxPerClaim)
 		cmds = cmds[:MaxPerClaim]
 	}
+	verifiedNew := 0
 	if len(cmds) > 0 {
-		if err := a.processClaim(ctx, cmds); err != nil {
+		n, err := a.processClaim(ctx, cmds)
+		if err != nil {
 			return err
 		}
+		verifiedNew = n
 	}
+	// Only a real long poll or a newly verified command resets the pacing:
+	// junk that fails verification, or a redelivery of an already journaled
+	// command, counts as an immediate empty answer.
+	a.pause = a.paceAfter(took, verifiedNew)
 	before := len(a.st.Blocks) + len(a.st.Seen)
 	a.st.Prune(a.Now())
 	if len(a.st.Blocks)+len(a.st.Seen) != before {
@@ -299,8 +317,9 @@ func (a *Agent) cycle(ctx context.Context) error {
 // command cannot pre-empt it: an unverified command is refused again each
 // time it comes. The journal is written once for the whole claim (one
 // fsync batch), before any result of a journaled command is reported, then
-// once more if the gateway confirmed blocks.
-func (a *Agent) processClaim(ctx context.Context, cmds []client.Claimed) error {
+// once more if the gateway confirmed blocks. It returns how many commands
+// were newly decided after passing verification (they reset the pacing).
+func (a *Agent) processClaim(ctx context.Context, cmds []client.Claimed) (verifiedNew int, err error) {
 	env := denylist.Snapshot(a.Sources)
 	outcomes := make([]state.Seen, len(cmds))
 	journaled := false
@@ -314,6 +333,7 @@ func (a *Agent) processClaim(ctx context.Context, cmds []client.Claimed) error {
 		if verified {
 			a.st.Seen[c.ID] = o
 			journaled = true
+			verifiedNew++
 		}
 		a.Logger.Info("command", "command_id", c.ID.String(), "status", o.Status, "output", o.Output, "verified", verified)
 	}
@@ -333,7 +353,7 @@ func (a *Agent) processClaim(ctx context.Context, cmds []client.Claimed) error {
 				confirmed = true
 			}
 		case errors.Is(err, client.ErrRevoked):
-			return a.purge()
+			return verifiedNew, a.purge()
 		default:
 			a.Logger.Warn("result not delivered; it will be reported again on redelivery", "command_id", c.ID.String(), "error_class", errClass(err))
 		}
@@ -341,7 +361,7 @@ func (a *Agent) processClaim(ctx context.Context, cmds []client.Claimed) error {
 	if confirmed {
 		_ = a.save()
 	}
-	return nil
+	return verifiedNew, nil
 }
 
 func failed(output string, code int, until time.Time) state.Seen {
