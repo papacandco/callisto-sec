@@ -1,0 +1,43 @@
+name: nftint
+
+# nftables integration tests. They create and delete tables in the kernel, so
+# they run in a throwaway network namespace (`unshare -n`) on a disposable
+# runner, never in a container and never on a workstation.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  GOTOOLCHAIN: local
+  CGO_ENABLED: "0"
+  GOFLAGS: -mod=readonly
+
+jobs:
+  nftint:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: load nf_tables
+        run: sudo modprobe nf_tables
+
+      - name: build the test binary as the runner user
+        run: go test -c -tags nftint -o nft.test ./internal/nft/
+
+      - name: run in a fresh network namespace
+        run: sudo unshare -n ./nft.test -test.v
