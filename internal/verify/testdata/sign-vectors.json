@@ -1,0 +1,61 @@
+{
+  "seed_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "kid": "csk-test-1",
+  "public_key_b64": "A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=",
+  "vectors": [
+    {
+      "name": "block_ipv4",
+      "command": {
+        "v": 1,
+        "kid": "csk-test-1",
+        "purpose": "command",
+        "command_id": "11111111-1111-4111-8111-111111111111",
+        "organization_id": "22222222-2222-4222-8222-222222222222",
+        "host_id": "33333333-3333-4333-8333-333333333333",
+        "action": "block_ip",
+        "ip": "203.0.113.7",
+        "ttl_s": 86400,
+        "issued_at": "2026-12-10T12:00:00Z",
+        "expires_at": "2026-12-10T12:10:00Z"
+      },
+      "canonical": "{\"v\":1,\"kid\":\"csk-test-1\",\"purpose\":\"command\",\"command_id\":\"11111111-1111-4111-8111-111111111111\",\"organization_id\":\"22222222-2222-4222-8222-222222222222\",\"host_id\":\"33333333-3333-4333-8333-333333333333\",\"action\":\"block_ip\",\"ip\":\"203.0.113.7\",\"ttl_s\":86400,\"issued_at\":\"2026-12-10T12:00:00Z\",\"expires_at\":\"2026-12-10T12:10:00Z\"}",
+      "signature": "+OnNRVIxVmbAYbADC8uspzHSDamQXXWy6dxlUqgzkC4mdTKOzMwxKOnDvVMDU+Jk57msc+JbzDoZGV7TCSgADA=="
+    },
+    {
+      "name": "block_ipv6",
+      "command": {
+        "v": 1,
+        "kid": "csk-test-1",
+        "purpose": "command",
+        "command_id": "44444444-4444-4444-8444-444444444444",
+        "organization_id": "22222222-2222-4222-8222-222222222222",
+        "host_id": "33333333-3333-4333-8333-333333333333",
+        "action": "block_ip",
+        "ip": "2001:db8::1",
+        "ttl_s": 3600,
+        "issued_at": "2026-12-10T12:00:00Z",
+        "expires_at": "2026-12-10T12:10:00Z"
+      },
+      "canonical": "{\"v\":1,\"kid\":\"csk-test-1\",\"purpose\":\"command\",\"command_id\":\"44444444-4444-4444-8444-444444444444\",\"organization_id\":\"22222222-2222-4222-8222-222222222222\",\"host_id\":\"33333333-3333-4333-8333-333333333333\",\"action\":\"block_ip\",\"ip\":\"2001:db8::1\",\"ttl_s\":3600,\"issued_at\":\"2026-12-10T12:00:00Z\",\"expires_at\":\"2026-12-10T12:10:00Z\"}",
+      "signature": "vGwfhjFYd/2+QP0qwJlOtrDBunwEas0GLllOx/bxM2RPW7N24yXfz4US0pSEKuC9PMgcd3ix/KoofpoT7ulIBw=="
+    },
+    {
+      "name": "unblock_ipv4",
+      "command": {
+        "v": 1,
+        "kid": "csk-test-1",
+        "purpose": "command",
+        "command_id": "55555555-5555-4555-8555-555555555555",
+        "organization_id": "22222222-2222-4222-8222-222222222222",
+        "host_id": "33333333-3333-4333-8333-333333333333",
+        "action": "unblock_ip",
+        "ip": "203.0.113.7",
+        "ttl_s": 0,
+        "issued_at": "2026-12-10T13:00:00Z",
+        "expires_at": "2026-12-10T13:10:00Z"
+      },
+      "canonical": "{\"v\":1,\"kid\":\"csk-test-1\",\"purpose\":\"command\",\"command_id\":\"55555555-5555-4555-8555-555555555555\",\"organization_id\":\"22222222-2222-4222-8222-222222222222\",\"host_id\":\"33333333-3333-4333-8333-333333333333\",\"action\":\"unblock_ip\",\"ip\":\"203.0.113.7\",\"ttl_s\":0,\"issued_at\":\"2026-12-10T13:00:00Z\",\"expires_at\":\"2026-12-10T13:10:00Z\"}",
+      "signature": "eJY+37D5aKCyYM58tlHv8Z/aOSY64CiN40W1u5XRnlOYbtV6ow+2L3CRRFG/eewC7McB2TvApBIFU5TtCi/wCA=="
+    }
+  ]
+}
