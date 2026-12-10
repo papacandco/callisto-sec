@@ -174,7 +174,7 @@ func TestClientResultAndBlocks(t *testing.T) {
 }
 
 func TestEnroll(t *testing.T) {
-	host := uuid.New()
+	host, org := uuid.New(), uuid.New()
 	var body map[string]any
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/sec/enroll" || r.Header.Get("Authorization") != "" {
@@ -187,14 +187,14 @@ func TestEnroll(t *testing.T) {
 			return
 		}
 		w.WriteHeader(http.StatusCreated)
-		_, _ = io.WriteString(w, `{"host_id":"`+host.String()+`","credential":"`+testCredential+`"}`)
+		_, _ = io.WriteString(w, `{"host_id":"`+host.String()+`","credential":"`+testCredential+`","organization_id":"`+org.String()+`"}`)
 	}))
 	t.Cleanup(srv.Close)
 	httpClient = srv.Client()
 	t.Cleanup(func() { httpClient = nil })
 
 	got, err := Enroll(context.Background(), srv.URL, "CSE-0123456789ABCDEFGHJKMNPQRS", "web-1", "dev")
-	if err != nil || got.HostID != host || got.Credential != testCredential || got.OrganizationID != uuid.Nil {
+	if err != nil || got.HostID != host || got.Credential != testCredential || got.OrganizationID != org {
 		t.Fatalf("got %+v %v", got, err)
 	}
 	if body["host_name"] != "web-1" || body["agent_version"] != "0.0.0-dev" {
@@ -208,7 +208,7 @@ func TestEnroll(t *testing.T) {
 }
 
 // TestEnrollOrganization: the organization comes with the enroll response
-// (strict UUID); a response without it falls back to trust on first use.
+// (strict UUID); a response without it fails the enrolment.
 func TestEnrollOrganization(t *testing.T) {
 	host := uuid.MustParse("33333333-3333-4333-8333-333333333333")
 	org := uuid.MustParse("22222222-2222-4222-8222-222222222222")
@@ -228,9 +228,10 @@ func TestEnrollOrganization(t *testing.T) {
 		t.Fatalf("with the field: %+v %v", got, err)
 	}
 
+	// The field is mandatory: there is no trust-on-first-use fallback.
 	reply = `{` + base + `}`
 	got, err = Enroll(context.Background(), srv.URL, "CSE-0123456789ABCDEFGHJKMNPQRS", "web-1", "1.0.0")
-	if err != nil || got.OrganizationID != uuid.Nil {
+	if !errors.Is(err, ErrNoOrganization) || got != (Enrollment{}) {
 		t.Fatalf("without the field: %+v %v", got, err)
 	}
 

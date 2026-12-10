@@ -201,10 +201,11 @@ func (e *env) enrolled(t *testing.T, host uuid.UUID) {
 	if err := os.MkdirAll(filepath.Dir(deps.paths.Credential), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeCredential(deps.paths.Credential, credentialFile{HostID: host, Credential: testCred}, -1, -1); err != nil {
+	if err := writeCredential(deps.paths.Credential, credentialFile{HostID: host, OrganizationID: e.newOrg, Credential: testCred}, -1, -1); err != nil {
 		t.Fatal(err)
 	}
 	st := state.New(host)
+	st.OrganizationID = e.newOrg
 	st.Blocks[uuid.New()] = state.Block{IP: netip.MustParseAddr("203.0.113.7"), Until: time.Now().Add(time.Hour)}
 	if err := st.Save(deps.paths.State); err != nil {
 		t.Fatal(err)
@@ -258,25 +259,30 @@ func TestEnrollReadsTheCodeFromEnvAndNeverPrintsIt(t *testing.T) {
 	}
 }
 
-// TestEnrollWithoutOrganizationFallsBack: an enroll response without
-// organization_id leaves it unknown in the credential and the state; the
-// agent then pins the organization of its first verified command.
-func TestEnrollWithoutOrganizationFallsBack(t *testing.T) {
+// TestEnrollWithoutOrganizationFails: the organization is mandatory; an
+// enroll response without it enrolls nothing and says why.
+func TestEnrollWithoutOrganizationFails(t *testing.T) {
 	e := setup(t)
-	e.newOrg = uuid.Nil
-	if code, out := e.run("enroll", "--code", testCode); code != 0 {
+	deps.enroll = func(context.Context, string, string, string, string) (client.Enrollment, error) {
+		return client.Enrollment{}, client.ErrNoOrganization
+	}
+	code, out := e.run("enroll", "--code", testCode)
+	if code != 1 || !strings.Contains(out, "organization_id") {
 		t.Fatalf("exit %d: %s", code, out)
 	}
-	cred, err := readCredential(deps.paths.Credential)
-	if err != nil || cred.HostID != e.newHost || cred.OrganizationID != uuid.Nil {
-		t.Fatalf("credential %+v %v", cred, err)
+	for _, p := range []string{deps.paths.Credential, deps.paths.State} {
+		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s written without an organization", p)
+		}
 	}
-	st, err := state.Load(deps.paths.State)
-	if err != nil || st.OrganizationID != uuid.Nil {
-		t.Fatalf("state %+v %v", st, err)
+	// Even an Enrollment with a nil organization (a broken client) is refused.
+	e2 := setup(t)
+	e2.newOrg = uuid.Nil
+	if code, _ := e2.run("enroll", "--code", testCode); code != 1 {
+		t.Fatalf("nil organization: exit %d", code)
 	}
-	if code, out := e.run("status"); code != 0 || !strings.Contains(out, "organization_id: pinned by the first command") {
-		t.Fatalf("status: %d %s", code, out)
+	if _, err := os.Stat(deps.paths.Credential); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("credential written with a nil organization")
 	}
 }
 
@@ -421,6 +427,14 @@ func TestCredentialFileShape(t *testing.T) {
 	}
 	if _, err := readCredential(path); err == nil {
 		t.Fatal("malformed credential file accepted")
+	}
+	// A credential without its organization is not an enrollment.
+	noOrg := `{"host_id":"33333333-3333-4333-8333-333333333333","credential":"` + testCred + `"}`
+	if err := os.WriteFile(path, []byte(noOrg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readCredential(path); err == nil {
+		t.Fatal("credential without organization_id accepted")
 	}
 	var c credentialFile
 	if err := json.Unmarshal([]byte(`{"host_id":"33333333-3333-4333-8333-333333333333","credential":"`+testCred+`"}`), &c); err != nil {

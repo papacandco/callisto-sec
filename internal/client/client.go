@@ -251,12 +251,16 @@ func (c *Client) Revoke(ctx context.Context) error {
 	return c.do(ctx, http.MethodPost, "/v1/sec/revoke", nil, nil)
 }
 
+// ErrNoOrganization: the enroll response does not say which organization
+// the host enrolled into. The agent refuses to enroll without it: the
+// organization is pinned at enrolment, never taken from a command.
+var ErrNoOrganization = errors.New("client: the enrollment response carries no organization_id (the Callisto gateway is out of date); nothing was enrolled")
+
 // Enrollment is the host identity secd hands out once.
 type Enrollment struct {
 	HostID uuid.UUID
-	// OrganizationID is the organization the host enrolled into. uuid.Nil
-	// when the response does not carry it (older gateway): the agent then
-	// pins the organization of its first verified command.
+	// OrganizationID is the organization the host enrolled into, always
+	// present and non-nil; every command must name it.
 	OrganizationID uuid.UUID
 	Credential     string
 }
@@ -292,17 +296,16 @@ func Enroll(ctx context.Context, endpoint, code, hostName, version string) (Enro
 	if !ok || !credentialPattern.MatchString(out.Credential) {
 		return Enrollment{}, malformed
 	}
-	e := Enrollment{HostID: hostID, Credential: out.Credential}
-	if out.OrganizationID != nil { // present: must be a strict UUID (null refused too)
-		var s string
-		if err := json.Unmarshal(out.OrganizationID, &s); err != nil {
-			return Enrollment{}, malformed
-		}
-		org, ok := strictUUID(s)
-		if !ok {
-			return Enrollment{}, malformed
-		}
-		e.OrganizationID = org
+	if out.OrganizationID == nil {
+		return Enrollment{}, ErrNoOrganization
 	}
-	return e, nil
+	var s string // a strict UUID string; null, a number or "" are malformed
+	if err := json.Unmarshal(out.OrganizationID, &s); err != nil {
+		return Enrollment{}, malformed
+	}
+	org, ok := strictUUID(s)
+	if !ok {
+		return Enrollment{}, malformed
+	}
+	return Enrollment{HostID: hostID, OrganizationID: org, Credential: out.Credential}, nil
 }

@@ -147,9 +147,7 @@ func requireRoot(sub string, stderr io.Writer) bool {
 
 // credentialFile is /var/lib/callisto-sec/credential: the host identity
 // and its secret. It is never printed. OrganizationID is the organization
-// secd returned at enrollment, pinned from then on; Nil when the enroll
-// response did not carry it, in which case the agent pins the organization
-// of its first verified command (trust on first use, fallback only).
+// secd returned at enrollment, pinned from then on; it is mandatory.
 type credentialFile struct {
 	HostID         uuid.UUID `json:"host_id"`
 	OrganizationID uuid.UUID `json:"organization_id"`
@@ -164,7 +162,7 @@ func readCredential(path string) (credentialFile, error) {
 		return credentialFile{}, err
 	}
 	var c credentialFile
-	if err := json.Unmarshal(raw, &c); err != nil || c.HostID == uuid.Nil || !credentialPattern.MatchString(c.Credential) {
+	if err := json.Unmarshal(raw, &c); err != nil || c.HostID == uuid.Nil || c.OrganizationID == uuid.Nil || !credentialPattern.MatchString(c.Credential) {
 		return credentialFile{}, errors.New("malformed credential file")
 	}
 	return c, nil
@@ -397,6 +395,9 @@ func cmdEnroll(args []string, stdout, stderr io.Writer) int {
 	case err != nil:
 		fmt.Fprintf(stderr, "callisto-sec enroll: enrollment failed: %v\n", err)
 		return 1
+	case enr.OrganizationID == uuid.Nil:
+		fmt.Fprintf(stderr, "callisto-sec enroll: enrollment failed: %v\n", client.ErrNoOrganization)
+		return 1
 	}
 
 	cred := credentialFile{HostID: enr.HostID, OrganizationID: enr.OrganizationID, Credential: enr.Credential}
@@ -418,12 +419,7 @@ func cmdStatus(stdout, stderr io.Writer) int {
 	cred, err := readCredential(deps.paths.Credential)
 	switch {
 	case err == nil:
-		fmt.Fprintf(stdout, "enrolled: yes\nhost_id: %s\n", cred.HostID)
-		if cred.OrganizationID != uuid.Nil {
-			fmt.Fprintf(stdout, "organization_id: %s\n", cred.OrganizationID)
-		} else {
-			fmt.Fprintln(stdout, "organization_id: pinned by the first command")
-		}
+		fmt.Fprintf(stdout, "enrolled: yes\nhost_id: %s\norganization_id: %s\n", cred.HostID, cred.OrganizationID)
 	case errors.Is(err, fs.ErrNotExist):
 		fmt.Fprintln(stdout, "enrolled: no")
 	case errors.Is(err, fs.ErrPermission):

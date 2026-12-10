@@ -43,8 +43,8 @@ type Seen struct {
 // State is the content of state.json.
 type State struct {
 	HostID uuid.UUID `json:"host_id"`
-	// OrganizationID is learnt from the first verified command (the enroll
-	// response does not carry it); later commands must match it.
+	// OrganizationID is the organization pinned at enrolment (credential
+	// file); a state of another organization is discarded at start.
 	OrganizationID uuid.UUID           `json:"organization_id"`
 	Blocks         map[uuid.UUID]Block `json:"blocks"`
 	Seen           map[uuid.UUID]Seen  `json:"seen"`

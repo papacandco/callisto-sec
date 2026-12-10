@@ -179,6 +179,7 @@ func newAgent(t *testing.T, api *fakeAPI, fw *fakeFW) (*Agent, *clock) {
 		DisabledPath:   filepath.Join(dir, "disabled"),
 		Cfg:            config.Defaults(),
 		HostID:         hostID,
+		OrganizationID: orgID,
 		Now:            clk.Now,
 		Logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Resolve:        func(context.Context) ([]netip.Addr, error) { return nil, nil },
@@ -267,7 +268,7 @@ func TestRedeliveryAfterRestartUsesThePersistedJournal(t *testing.T) {
 	again.ClaimToken = uuid.New()
 	api2 := &fakeAPI{claims: [][]client.Claimed{{again}}}
 	b := &Agent{API: api2, FW: fw, StatePath: a.StatePath, CredentialPath: a.CredentialPath, DisabledPath: a.DisabledPath,
-		Cfg: a.Cfg, HostID: hostID, Now: clk.Now, Logger: a.Logger, Resolve: a.Resolve, ErrorPause: time.Nanosecond}
+		Cfg: a.Cfg, HostID: hostID, OrganizationID: orgID, Now: clk.Now, Logger: a.Logger, Resolve: a.Resolve, ErrorPause: time.Nanosecond}
 	if err := b.start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -405,8 +406,7 @@ func TestWrongOrganizationIsRefused(t *testing.T) {
 	}
 }
 
-// newPinnedAgent is an agent whose organization came with the enroll
-// response (credential file), as with a current gateway.
+// newPinnedAgent is an agent enrolled into org, on a given state file.
 func newPinnedAgent(t *testing.T, api *fakeAPI, fw *fakeFW, org uuid.UUID, statePath string) *Agent {
 	t.Helper()
 	dir := t.TempDir()
@@ -463,7 +463,7 @@ func TestStateOfAnotherOrganizationIsDiscarded(t *testing.T) {
 	s := signer{t, testKey(t)}
 	api := &fakeAPI{claims: [][]client.Claimed{{s.block(target, 86400)}}}
 	fw := newFW()
-	a, _ := newAgent(t, api, fw) // trust on first use pins orgID
+	a, _ := newAgent(t, api, fw) // enrolled into orgID
 	if err := a.cycle(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -476,6 +476,26 @@ func TestStateOfAnotherOrganizationIsDiscarded(t *testing.T) {
 	}
 	if b.st.OrganizationID != otherOr || len(b.st.Blocks) != 0 {
 		t.Fatalf("state %+v", b.st)
+	}
+}
+
+// TestNoOrganizationNoStart: the organization comes from enrolment only;
+// an agent without one never starts and never pins it from a command.
+func TestNoOrganizationNoStart(t *testing.T) {
+	s := signer{t, testKey(t)}
+	api := &fakeAPI{claims: [][]client.Claimed{{s.block(target, 3600)}}}
+	fw := newFW()
+	dir := t.TempDir()
+	a := &Agent{API: api, FW: fw, StatePath: filepath.Join(dir, "s"), CredentialPath: filepath.Join(dir, "c"), DisabledPath: filepath.Join(dir, "d"),
+		Cfg: config.Defaults(), HostID: hostID, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Resolve: func(context.Context) ([]netip.Addr, error) { return nil, nil }}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := a.Run(ctx); err == nil || errors.Is(err, ErrExitRevoked) {
+		t.Fatalf("Run without an organization: %v", err)
+	}
+	if api.claimN != 0 || len(fw.blocks) != 0 {
+		t.Fatalf("claimed %d, blocked %v", api.claimN, fw.blocks)
 	}
 }
 
@@ -710,7 +730,7 @@ func TestRevokedOnBlocksKeepsTheTable(t *testing.T) {
 	fw := newFW()
 	dir := t.TempDir()
 	a := &Agent{API: api, FW: fw, StatePath: filepath.Join(dir, "s"), CredentialPath: filepath.Join(dir, "c"), DisabledPath: filepath.Join(dir, "d"),
-		Cfg: config.Defaults(), HostID: hostID, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Cfg: config.Defaults(), HostID: hostID, OrganizationID: orgID, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Resolve: func(context.Context) ([]netip.Addr, error) { return nil, nil }}
 	assertRevoked(t, a, fw, a.Run(context.Background()))
 }
@@ -825,7 +845,7 @@ func TestTamperedStateIsNotReapplied(t *testing.T) {
 	}
 	fw2 := newFW()
 	a2 := &Agent{API: &fakeAPI{}, FW: fw2, StatePath: a.StatePath, CredentialPath: a.CredentialPath, DisabledPath: a.DisabledPath,
-		Cfg: a.Cfg, HostID: hostID, Now: a.Now, Logger: a.Logger, Resolve: a.Resolve}
+		Cfg: a.Cfg, HostID: hostID, OrganizationID: orgID, Now: a.Now, Logger: a.Logger, Resolve: a.Resolve}
 	if err := a2.start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -842,7 +862,7 @@ func TestCorruptStateAtStartIsEmptyAndRuns(t *testing.T) {
 	}
 	fw := newFW()
 	a := &Agent{API: &fakeAPI{}, FW: fw, StatePath: path, CredentialPath: filepath.Join(dir, "c"), DisabledPath: filepath.Join(dir, "d"),
-		Cfg: config.Defaults(), HostID: hostID, Now: func() time.Time { return t0 }, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Cfg: config.Defaults(), HostID: hostID, OrganizationID: orgID, Now: func() time.Time { return t0 }, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Resolve: func(context.Context) ([]netip.Addr, error) { return nil, nil }}
 	if err := a.start(context.Background()); err != nil {
 		t.Fatal(err)

@@ -66,6 +66,9 @@ const (
 // not restart it.
 var ErrExitRevoked = errors.New("agent: host revoked, credential and state removed")
 
+// ErrNoOrganization: the credential carries no organization; re-enroll.
+var ErrNoOrganization = errors.New("agent: no organization pinned at enrolment; run `callisto-sec enroll` again")
+
 // Agent is one running agent.
 type Agent struct {
 	API                                     client.API
@@ -74,8 +77,8 @@ type Agent struct {
 	Cfg                                     config.Config
 	HostID                                  uuid.UUID
 	// OrganizationID is the organization from the enroll response (credential
-	// file). uuid.Nil when the gateway did not send it: the first verified
-	// command then pins it (trust on first use, fallback only).
+	// file), pinned at enrolment. Required: the agent does not start without
+	// it, and it is never taken from a command.
 	OrganizationID uuid.UUID
 	Now            func() time.Time
 	Logger         *slog.Logger
@@ -137,6 +140,9 @@ func (a *Agent) Run(ctx context.Context) error {
 // reconciles once.
 func (a *Agent) start(ctx context.Context) error {
 	a.defaults()
+	if a.OrganizationID == uuid.Nil {
+		return ErrNoOrganization
+	}
 	st, err := state.Load(a.StatePath)
 	if err != nil {
 		a.Logger.Warn("state file unreadable, starting from an empty state", "error_class", "state_corrupt")
@@ -147,14 +153,12 @@ func (a *Agent) start(ctx context.Context) error {
 		}
 		st = state.New(a.HostID)
 	}
-	if a.OrganizationID != uuid.Nil {
-		// The enroll response is the authority on the organization.
-		if st.OrganizationID != uuid.Nil && st.OrganizationID != a.OrganizationID {
-			a.Logger.Warn("state file pinned to another organization than the enrollment, starting from an empty state")
-			st = state.New(a.HostID)
-		}
-		st.OrganizationID = a.OrganizationID
+	// The enroll response is the authority on the organization.
+	if st.OrganizationID != uuid.Nil && st.OrganizationID != a.OrganizationID {
+		a.Logger.Warn("state file pinned to another organization than the enrollment, starting from an empty state")
+		st = state.New(a.HostID)
 	}
+	st.OrganizationID = a.OrganizationID
 	a.st = st
 	now := a.Now()
 	a.resolve(ctx)
@@ -303,12 +307,7 @@ func (a *Agent) decide(c client.Claimed, env denylist.Env) (outcome state.Seen, 
 // nftables.
 func (a *Agent) apply(c client.Claimed, cmd verify.Command, env denylist.Env, now time.Time) state.Seen {
 	until := cmd.ExpiresAt
-	switch {
-	case a.st.OrganizationID == uuid.Nil:
-		// The enroll response does not carry the organization: the first
-		// verified command pins it, every later one must match.
-		a.st.OrganizationID = cmd.OrganizationID
-	case a.st.OrganizationID != cmd.OrganizationID:
+	if cmd.OrganizationID != a.OrganizationID {
 		return failed(OutWrongOrganization, ExitRejected, until)
 	}
 
@@ -454,7 +453,7 @@ func (a *Agent) reapply() {
 	for id, b := range a.st.Blocks {
 		cmd, refusal := verify.VerifySignatureOnly(b.Payload, b.Signature, b.Kid, a.HostID)
 		if refusal != "" || cmd.Action != verify.ActionBlock || cmd.IP != b.IP || cmd.CommandID != id ||
-			(a.st.OrganizationID != uuid.Nil && cmd.OrganizationID != a.st.OrganizationID) {
+			cmd.OrganizationID != a.OrganizationID {
 			a.Logger.Warn("dropping a stored block that no longer verifies", "command_id", id.String())
 			delete(a.st.Blocks, id)
 			changed = true
