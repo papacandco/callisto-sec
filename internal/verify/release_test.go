@@ -3,31 +3,31 @@
 package verify
 
 import (
-	"crypto/ed25519"
 	"os"
-	"regexp"
 	"testing"
 )
 
-var productionKid = regexp.MustCompile(`^csk-[0-9]{4}-[0-9]{2}$`)
-
 // TestProductionKeysOnly runs in the release workflow
 // (CALLISTO_SEC_RELEASE=1) before goreleaser: a release must carry at least
-// one production key and nothing else.
+// one production key, and every key must pass productionKeyProblem (not the
+// published test key, not a small-order point, 32 bytes).
 func TestProductionKeysOnly(t *testing.T) {
 	if os.Getenv("CALLISTO_SEC_RELEASE") != "1" {
 		t.Skip("release check: set CALLISTO_SEC_RELEASE=1")
 	}
-	if len(PublicKeys) < 1 {
-		t.Fatal("no production public key compiled in (internal/verify/keys_prod.go)")
+	for _, p := range productionKeysProblems(PublicKeys) {
+		t.Error(p)
 	}
-	for kid, key := range PublicKeys {
-		if !productionKid.MatchString(kid) {
-			t.Errorf("kid %q is not a production kid", kid)
-		}
-		if len(key) != ed25519.PublicKeySize {
-			t.Errorf("kid %q: key of %d bytes", kid, len(key))
-		}
+}
+
+// TestProductionKeysAreSound runs in every build without -tags devkeys,
+// release or not: no compiled key may be weak, even before the first one.
+func TestProductionKeysAreSound(t *testing.T) {
+	if len(PublicKeys) == 0 {
+		return
+	}
+	for _, p := range productionKeysProblems(PublicKeys) {
+		t.Error(p)
 	}
 }
 
