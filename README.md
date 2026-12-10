@@ -139,7 +139,7 @@ Each release also carries an SBOM and a build provenance attestation
 
 ## Build and test
 
-Go 1.24, no cgo.
+Go 1.26.11 (the `go` line of go.mod, which every workflow reads), no cgo.
 
 ```sh
 make build        # static binaries in dist/

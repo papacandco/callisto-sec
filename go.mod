@@ -1,6 +1,6 @@
 module github.com/papacandco/callisto-sec
 
-go 1.24
+go 1.26.11
 
 require (
 	github.com/google/nftables v0.3.0
