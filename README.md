@@ -76,6 +76,14 @@ sudo callisto-sec disable   # removes the table and refuses every order, without
 sudo callisto-sec enable    # back to normal
 ```
 
+## Revocation from Callisto
+
+When the server is revoked in Callisto, the agent deletes its credential and its state, stops asking for
+orders and exits (systemd does not restart it). It does not remove the blocks already in place: that
+answer from the server is not signed, so it is not allowed to lift protection. Each block carries its
+own kernel timeout, set from its signed duration (30 days at most), and ends on its own. To remove them
+at once, run `sudo callisto-sec disable` or `sudo callisto-sec uninstall`.
+
 `sudo callisto-sec status` shows whether the server is enrolled, its `host_id`, whether the agent is
 disabled, the number of active blocks and whether the table is present. It never shows the credential.
 

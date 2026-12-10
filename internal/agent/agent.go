@@ -3,8 +3,9 @@
 // apply the rest to table inet callisto_sec, persist, then report.
 //
 // The server can only remove blocks through reconciliation; it adds one
-// only through a signed command. A 401 never purges anything; only a 410
-// {"error":"revoked"} does.
+// only through a signed command. A 401 never purges anything. A 410
+// {"error":"revoked"} removes the credential and the state and stops the
+// agent, but keeps the applied blocks until their signed TTL ends.
 package agent
 
 import (
@@ -56,7 +57,7 @@ const (
 
 // ErrExitRevoked: the host was revoked; main exits with 78 so systemd does
 // not restart it.
-var ErrExitRevoked = errors.New("agent: host revoked, local state purged")
+var ErrExitRevoked = errors.New("agent: host revoked, credential and state removed")
 
 // Agent is one running agent.
 type Agent struct {
@@ -474,13 +475,15 @@ func (a *Agent) reconcile(ctx context.Context) error {
 	return nil
 }
 
-// purge is the end of life on 410 revoked: remove the table, the
-// credential and the state, then stop.
+// purge is the end of life on 410 revoked: remove the credential and the
+// claim state, then stop (exit 78, no restart). The table is kept: a 410 is
+// not signed, so it must not lift protection. Every element of block4 and
+// block6 carries its own kernel timeout (the sets are created with the
+// timeout flag and Ensure refuses a set without it), set from the signed
+// TTL (<= 30 days), so the blocks expire on their own with no agent
+// running. `callisto-sec uninstall`, run by root, still removes the table.
 func (a *Agent) purge() error {
-	a.Logger.Warn("host revoked by Callisto: removing table inet callisto_sec, the credential and the state")
-	if err := a.FW.Delete(); err != nil {
-		a.Logger.Error("nftables delete failed", "error_class", "nft")
-	}
+	a.Logger.Warn("host revoked by Callisto: removing the credential and the state; applied blocks stay until their signed TTL ends")
 	for _, p := range []string{a.CredentialPath, a.StatePath} {
 		if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			a.Logger.Error("file removal failed", "path", p)

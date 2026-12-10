@@ -556,21 +556,16 @@ func TestUnauthorizedNeverPurges(t *testing.T) {
 	}
 }
 
-func TestRevokedPurgesAndStops(t *testing.T) {
-	s := signer{t, testKey(t)}
-	api := &fakeAPI{claims: [][]client.Claimed{{s.block(target, 86400)}}}
-	fw := newFW()
-	a, _ := newAgent(t, api, fw)
-	if err := a.cycle(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	api.claimErr = client.ErrRevoked
-	err := a.Run(context.Background())
+// assertRevoked: a 410 removes the credential and the state and stops the
+// agent, but never touches the table: a 410 is not signed, so the blocks
+// already applied stay until their signed TTL ends (kernel set timeout).
+func assertRevoked(t *testing.T, a *Agent, fw *fakeFW, err error) {
+	t.Helper()
 	if !errors.Is(err, ErrExitRevoked) {
 		t.Fatalf("Run: %v", err)
 	}
-	if fw.deletes != 1 || fw.exists {
-		t.Fatalf("table not deleted: %d", fw.deletes)
+	if fw.deletes != 0 || !fw.exists || len(fw.unblocks) != 0 {
+		t.Fatalf("a 410 lifted protection: deletes %d unblocks %v", fw.deletes, fw.unblocks)
 	}
 	for _, p := range []string{a.CredentialPath, a.StatePath} {
 		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
@@ -579,15 +574,44 @@ func TestRevokedPurgesAndStops(t *testing.T) {
 	}
 }
 
-func TestRevokedOnBlocksPurgesToo(t *testing.T) {
+func TestRevokedKeepsBlocksAndStops(t *testing.T) {
+	s := signer{t, testKey(t)}
+	c := s.block(target, 86400)
+	api := &fakeAPI{claims: [][]client.Claimed{{c}}, blocks: []uuid.UUID{c.ID}}
+	fw := newFW()
+	a, _ := newAgent(t, api, fw)
+	if err := a.cycle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	api.claimErr = client.ErrRevoked
+	claims := api.claimN
+	assertRevoked(t, a, fw, a.Run(context.Background()))
+	if ttl, ok := fw.elems[target]; !ok || ttl != 86400*time.Second {
+		t.Fatalf("block not kept with its remaining signed TTL: %v %v", ok, ttl)
+	}
+	if api.claimN != claims+1 {
+		t.Fatalf("claimed again after the 410: %d", api.claimN-claims)
+	}
+}
+
+func TestRevokedOnBlocksKeepsTheTable(t *testing.T) {
 	api := &fakeAPI{blocksErr: client.ErrRevoked}
 	fw := newFW()
 	dir := t.TempDir()
 	a := &Agent{API: api, FW: fw, StatePath: filepath.Join(dir, "s"), CredentialPath: filepath.Join(dir, "c"), DisabledPath: filepath.Join(dir, "d"),
 		Cfg: config.Defaults(), HostID: hostID, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		Resolve: func(context.Context) ([]netip.Addr, error) { return nil, nil }}
-	if err := a.Run(context.Background()); !errors.Is(err, ErrExitRevoked) || fw.deletes != 1 {
-		t.Fatalf("Run: %v, deletes %d", err, fw.deletes)
+	assertRevoked(t, a, fw, a.Run(context.Background()))
+}
+
+func TestRevokedOnResultKeepsTheBlock(t *testing.T) {
+	s := signer{t, testKey(t)}
+	api := &fakeAPI{claims: [][]client.Claimed{{s.block(target, 86400)}}, resultErr: client.ErrRevoked}
+	fw := newFW()
+	a, _ := newAgent(t, api, fw)
+	assertRevoked(t, a, fw, a.cycle(context.Background()))
+	if _, ok := fw.elems[target]; !ok {
+		t.Fatal("block removed on a 410")
 	}
 }
 
