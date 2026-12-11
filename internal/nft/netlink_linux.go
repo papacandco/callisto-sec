@@ -161,6 +161,10 @@ func complete(c *nftables.Conn) bool {
 	return true
 }
 
+// KernelExpiry is true: every element of block4/block6 carries its own
+// kernel timeout (Ensure refuses a set without the timeout flag).
+func (*Netlink) KernelExpiry() bool { return true }
+
 // Ensure creates the table if absent, or replaces it in one batch when it
 // is incomplete (someone flushed a chain or a set).
 func (n *Netlink) Ensure() error {

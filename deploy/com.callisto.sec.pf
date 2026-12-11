@@ -1,0 +1,9 @@
+# callisto-sec: pf rules of the anchor com.callisto.sec (macOS).
+# Installed as /etc/pf.anchors/com.callisto.sec and loaded from /etc/pf.conf.
+# The agent only adds and removes addresses in these two tables; it never
+# loads rules. `quick` ends the evaluation: a blocked source is dropped
+# whatever comes after.
+table <callisto_sec4> persist
+table <callisto_sec6> persist
+block drop in quick inet from <callisto_sec4> to any
+block drop in quick inet6 from <callisto_sec6> to any

@@ -36,8 +36,14 @@ const ManagementTable = "callisto"
 // ErrUnsupported is returned on systems without nftables (anything but Linux).
 var ErrUnsupported = errors.New("nftables needs Linux")
 
-// Firewall is what the agent needs from nftables.
+// Firewall is what the agent needs from the system firewall: nftables on
+// Linux, pf on macOS, WFP on Windows.
 type Firewall interface {
+	// KernelExpiry reports whether each blocked address carries its own
+	// timeout in the kernel (nftables). Without it (pf, WFP) the agent
+	// removes expired addresses itself, empties its table at start, and
+	// drains instead of exiting on a revocation.
+	KernelExpiry() bool
 	// Ensure creates the table, its sets and its chain if any is missing.
 	Ensure() error
 	// Exists reports whether the table is present and complete.

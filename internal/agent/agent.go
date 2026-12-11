@@ -183,10 +183,16 @@ func (a *Agent) paceAfter(took time.Duration, commands int) time.Duration {
 func (a *Agent) Run(ctx context.Context) error {
 	a.defaults()
 	if err := a.start(ctx); err != nil {
+		if errors.Is(err, errDrain) {
+			return a.drain(ctx)
+		}
 		return err
 	}
 	for ctx.Err() == nil {
 		err := a.cycle(ctx)
+		if errors.Is(err, errDrain) {
+			return a.drain(ctx)
+		}
 		if errors.Is(err, ErrExitRevoked) {
 			return err
 		}
@@ -227,6 +233,7 @@ func (a *Agent) start(ctx context.Context) error {
 	}
 	st.OrganizationID = a.OrganizationID
 	a.st = st
+	a.emptyTable()
 	now := a.Now()
 	a.resolve(ctx)
 	a.lastResolve = now
@@ -241,6 +248,9 @@ func (a *Agent) start(ctx context.Context) error {
 func (a *Agent) cycle(ctx context.Context) error {
 	a.pause, a.errPause = 0, a.ErrorPause
 	now := a.Now()
+	if a.prune(now) {
+		_ = a.save()
+	}
 	if now.Sub(a.lastResolve) >= ResolveEvery {
 		a.resolve(ctx)
 		a.lastResolve = now
@@ -302,12 +312,59 @@ func (a *Agent) cycle(ctx context.Context) error {
 	// junk that fails verification, or a redelivery of an already journaled
 	// command, counts as an immediate empty answer.
 	a.pause = a.paceAfter(took, verifiedNew)
-	before := len(a.st.Blocks) + len(a.st.Seen)
-	a.st.Prune(a.Now())
-	if len(a.st.Blocks)+len(a.st.Seen) != before {
+	if a.prune(a.Now()) {
 		_ = a.save()
 	}
 	return nil
+}
+
+// prune drops from the state what is over. On a firewall without kernel
+// timeouts (pf, WFP) it also removes each address no live order holds any
+// more: the agent is then the only thing that ends a block. It reports
+// whether the state changed.
+func (a *Agent) prune(now time.Time) bool {
+	before := len(a.st.Blocks) + len(a.st.Seen)
+	var held map[netip.Addr]bool
+	if !a.FW.KernelExpiry() {
+		held = a.heldIPs()
+	}
+	a.st.Prune(now)
+	if held != nil {
+		still := a.heldIPs()
+		for ip := range held {
+			if still[ip] {
+				continue
+			}
+			if _, err := a.FW.Unblock(ip); err != nil {
+				a.Logger.Error("firewall unblock of an expired address failed", "error_class", "nft")
+			}
+		}
+	}
+	return len(a.st.Blocks)+len(a.st.Seen) != before
+}
+
+func (a *Agent) heldIPs() map[netip.Addr]bool {
+	held := make(map[netip.Addr]bool, len(a.st.Blocks))
+	for _, b := range a.st.Blocks {
+		held[b.IP] = true
+	}
+	return held
+}
+
+// emptyTable starts a firewall without kernel timeouts from nothing: what a
+// previous run left in it (its table survives the process until a reboot)
+// may have expired since. reapply then puts back the live blocks. Never on
+// nftables, whose elements expire on their own, nor when disabled.
+func (a *Agent) emptyTable() {
+	if a.FW.KernelExpiry() || a.disabled() {
+		return
+	}
+	if err := a.FW.Delete(); err != nil {
+		a.Logger.Error("firewall table could not be emptied at start", "error_class", "nft")
+	}
+	if err := a.FW.Ensure(); err != nil {
+		a.Logger.Error("firewall table creation failed", "error_class", "nft")
+	}
 }
 
 // processClaim handles the commands of one claim. A redelivered command
@@ -536,7 +593,7 @@ func (a *Agent) checkTable(force bool) {
 // again and each address checked against the deny list of now.
 func (a *Agent) reapply() {
 	now := a.Now()
-	a.st.Prune(now)
+	a.prune(now)
 	env := denylist.Snapshot(a.Sources)
 	changed := false
 	until := map[netip.Addr]time.Time{}
@@ -617,15 +674,106 @@ func (a *Agent) reconcile(ctx context.Context) error {
 // timeout flag and Ensure refuses a set without it), set from the signed
 // TTL (<= 30 days), so the blocks expire on their own with no agent
 // running. `callisto-sec uninstall`, run by root, still removes the table.
+//
+// A firewall without kernel timeouts (pf, WFP) would keep the blocks for
+// ever: there the credential goes now, the state stays, and the agent
+// drains (errDrain, see drain) instead of stopping.
 func (a *Agent) purge() error {
+	if !a.FW.KernelExpiry() {
+		a.Logger.Warn("host revoked by Callisto: credential removed; applied blocks stay until their signed TTL ends, then the agent stops")
+		removeIfPresent(a.Logger, a.CredentialPath)
+		_ = a.save()
+		return errDrain
+	}
 	a.Logger.Warn("host revoked by Callisto: removing the credential and the state; applied blocks stay until their signed TTL ends")
 	for _, p := range []string{a.CredentialPath, a.StatePath} {
-		if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			a.Logger.Error("file removal failed", "path", p)
-		}
+		removeIfPresent(a.Logger, p)
 	}
 	a.st = state.New(a.HostID)
 	return ErrExitRevoked
+}
+
+// errDrain: revoked on a firewall without kernel timeouts; Run drains.
+var errDrain = errors.New("agent: revoked, draining the applied blocks")
+
+// Drain wait bounds: the next end of a block, never busier than once a
+// second nor sleepier than once a minute.
+const (
+	MinDrainWait = time.Second
+	MaxDrainWait = time.Minute
+)
+
+// Drain is the start of an agent restarted in the middle of a drain (the
+// credential is gone, the state is still there): it trusts only the stored
+// blocks whose signature verifies again for the host and organization of
+// the state, holds them until their signed end without the gateway, then
+// removes the state and returns ErrExitRevoked.
+func (a *Agent) Drain(ctx context.Context) error {
+	a.defaults()
+	st, err := state.Load(a.StatePath)
+	if err != nil {
+		a.Logger.Warn("state file unreadable while draining, nothing to hold", "error_class", "state_corrupt")
+	}
+	a.HostID, a.OrganizationID = st.HostID, st.OrganizationID
+	a.st = st
+	a.emptyTable()
+	if !a.disabled() {
+		a.reapply()
+	}
+	return a.drain(ctx)
+}
+
+// drain holds the applied blocks of a revoked host until the last signed
+// end, removing each address when its last order ends, then removes the
+// state and returns ErrExitRevoked (exit 78, no restart). No claim, no
+// reconciliation: the credential is gone. Stopped by the service manager
+// meanwhile, it returns nil and Drain resumes at the next start.
+func (a *Agent) drain(ctx context.Context) error {
+	for {
+		if a.reenrolled() {
+			a.Logger.Info("re-enrolled while draining: restarting with the new identity")
+			return ErrReenrolled
+		}
+		now := a.Now()
+		if a.prune(now) {
+			_ = a.save()
+		}
+		if len(a.st.Blocks) == 0 || a.disabled() {
+			removeIfPresent(a.Logger, a.StatePath)
+			a.Logger.Info("revoked host drained: every block reached its signed end")
+			return ErrExitRevoked
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		a.Sleep(ctx, a.drainWait(now))
+	}
+}
+
+// ErrReenrolled: a credential appeared while draining (callisto-sec enroll
+// ran). The state is left to the new identity, which empties the table at
+// its start; main exits 1 so the service manager restarts the agent.
+var ErrReenrolled = errors.New("agent: re-enrolled while draining")
+
+func (a *Agent) reenrolled() bool {
+	_, err := os.Stat(a.CredentialPath)
+	return err == nil
+}
+
+func (a *Agent) drainWait(now time.Time) time.Duration {
+	wait := MaxDrainWait
+	for _, b := range a.st.Blocks {
+		if d := b.Until.Sub(now); d < wait {
+			wait = d
+		}
+	}
+	return min(max(wait, MinDrainWait), MaxDrainWait)
+}
+
+func removeIfPresent(logger *slog.Logger, path string) {
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		logger.Error("file removal failed", "path", path)
+	}
 }
 
 func (a *Agent) disabled() bool {

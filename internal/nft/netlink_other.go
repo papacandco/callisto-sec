@@ -16,6 +16,7 @@ var _ Firewall = (*Netlink)(nil)
 // New returns ErrUnsupported outside Linux.
 func New() (*Netlink, error) { return nil, ErrUnsupported }
 
+func (*Netlink) KernelExpiry() bool                    { return true }
 func (*Netlink) Ensure() error                         { return ErrUnsupported }
 func (*Netlink) Exists() (bool, error)                 { return false, ErrUnsupported }
 func (*Netlink) Block(netip.Addr, time.Duration) error { return ErrUnsupported }

@@ -26,15 +26,9 @@ type Sources struct {
 	ProcRoute, ProcIPv6Route string   // /proc/net/route, /proc/net/ipv6_route
 	Endpoint                 []netip.Addr
 	Nft                      ManagementReader
-}
-
-// DefaultSources returns the paths of a Linux host.
-func DefaultSources() Sources {
-	return Sources{
-		ResolvConf:    []string{"/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"},
-		ProcRoute:     "/proc/net/route",
-		ProcIPv6Route: "/proc/net/ipv6_route",
-	}
+	// System returns the gateways and name servers an OS API knows of
+	// (routing table on macOS, adapters on Windows); nil on Linux.
+	System func() (gateways, nameservers []netip.Addr)
 }
 
 // Snapshot builds an Env from the machine. It only reads files and the
@@ -53,6 +47,11 @@ func Snapshot(s Sources) Env {
 	}
 	for _, path := range s.ResolvConf {
 		ns, _ := parseResolvConf(path)
+		env.Nameservers = append(env.Nameservers, ns...)
+	}
+	if s.System != nil {
+		gw, ns := s.System()
+		env.Gateways = append(env.Gateways, gw...)
 		env.Nameservers = append(env.Nameservers, ns...)
 	}
 	env.Endpoint = append(env.Endpoint, s.Endpoint...)

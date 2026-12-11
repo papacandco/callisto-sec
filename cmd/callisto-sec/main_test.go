@@ -1,3 +1,8 @@
+// The subcommand tests rely on Unix ownership (fchown to oneself, planted
+// symlinks, Stat_t); the Windows directory protection is a DACL.
+
+//go:build unix
+
 package main
 
 import (
@@ -26,10 +31,12 @@ const (
 )
 
 type fakeFW struct {
-	exists  bool
-	deletes int
+	exists       bool
+	deletes      int
+	selfExpiring bool // pf or WFP: no kernel timeout
 }
 
+func (f *fakeFW) KernelExpiry() bool                        { return !f.selfExpiring }
 func (f *fakeFW) Ensure() error                             { f.exists = true; return nil }
 func (f *fakeFW) Exists() (bool, error)                     { return f.exists, nil }
 func (f *fakeFW) Block(netip.Addr, time.Duration) error     { return nil }
@@ -405,6 +412,48 @@ func TestRunNeedsEnrollment(t *testing.T) {
 	e := setup(t)
 	if code, _ := e.run("run"); code != 1 {
 		t.Fatalf("exit %d", code)
+	}
+}
+
+// A pf or WFP agent restarted in the middle of a revocation drain finds the
+// state without the credential: it resumes the drain, and with nothing left
+// to hold removes the state and exits with the no-restart code.
+func TestRunResumesTheDrainOfARevokedHost(t *testing.T) {
+	e := setup(t)
+	e.fw.selfExpiring = true
+	host := uuid.MustParse("33333333-3333-4333-8333-333333333333")
+	if err := os.MkdirAll(filepath.Dir(deps.paths.State), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	st := state.New(host)
+	st.OrganizationID = e.newOrg
+	st.Blocks[uuid.New()] = state.Block{IP: netip.MustParseAddr("203.0.113.7"), Until: time.Now().Add(-time.Minute)}
+	if err := st.Save(deps.paths.State); err != nil {
+		t.Fatal(err)
+	}
+	if code, out := e.run("run"); code != exitRevoked {
+		t.Fatalf("exit %d: %s", code, out)
+	}
+	if _, err := os.Stat(deps.paths.State); err == nil {
+		t.Fatal("state kept after the drain")
+	}
+}
+
+// nftables expires its own elements: a state without a credential is not a
+// drain, the agent asks for an enrollment and leaves the state alone.
+func TestRunWithoutCredentialOnNftablesNeedsEnrollment(t *testing.T) {
+	e := setup(t)
+	if err := os.MkdirAll(filepath.Dir(deps.paths.State), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.New(e.newHost).Save(deps.paths.State); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := e.run("run"); code != 1 {
+		t.Fatalf("exit %d", code)
+	}
+	if _, err := os.Stat(deps.paths.State); err != nil {
+		t.Fatal("state removed without a drain")
 	}
 }
 

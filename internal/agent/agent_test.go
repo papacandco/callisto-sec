@@ -140,9 +140,13 @@ type fakeFW struct {
 	unblocks []netip.Addr
 	ensures  int
 	deletes  int
+	// selfExpiring: like pf and WFP, no per-element kernel timeout.
+	selfExpiring bool
 }
 
 func newFW() *fakeFW { return &fakeFW{exists: true, elems: map[netip.Addr]time.Duration{}} }
+
+func (f *fakeFW) KernelExpiry() bool { return !f.selfExpiring }
 
 func (f *fakeFW) Ensure() error         { f.ensures++; f.exists = true; return nil }
 func (f *fakeFW) Exists() (bool, error) { return f.exists, nil }

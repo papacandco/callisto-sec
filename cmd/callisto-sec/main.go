@@ -2,13 +2,16 @@
 // or unblock one IP address for a bounded time, on a command signed by
 // Callisto, and nothing else.
 //
-//	callisto-sec run        the agent (systemd unit, user callisto-sec)
-//	callisto-sec enroll     enroll this server with a one-time code (root)
+//	callisto-sec run        the agent (systemd unit as user callisto-sec, LaunchDaemon, Windows service)
+//	callisto-sec enroll     enroll this server with a one-time code (root / administrator)
 //	callisto-sec status     enrollment, emergency stop, active blocks, table
 //	callisto-sec disable    emergency stop: remove the table, refuse everything (root)
 //	callisto-sec enable     undo disable (root)
 //	callisto-sec uninstall  remove the table, the credential and the state (root)
 //	callisto-sec version
+//
+// The table is nftables' table inet callisto_sec on Linux, the pf anchor
+// com.callisto.sec on macOS and the WFP sublayer callisto-sec on Windows.
 package main
 
 import (
@@ -21,12 +24,8 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
-	"os/signal"
-	"os/user"
 	"path/filepath"
 	"regexp"
-	"strconv"
-	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -45,8 +44,11 @@ var version = "dev"
 // ServiceUser owns the credential and the state.
 const ServiceUser = "callisto-sec"
 
-// exitRevoked stops systemd from restarting the unit (RestartPreventExitStatus=78).
-const exitRevoked = 78
+// exitRevoked stops the service manager from restarting a revoked agent:
+// 78 for systemd (RestartPreventExitStatus=78) and Windows (the service
+// handler reports it as a clean stop), 0 for launchd (KeepAlive restarts
+// any non-zero exit).
+const exitRevoked = platformExitRevoked
 
 type paths struct {
 	Config, Disabled, Credential, State string
@@ -64,22 +66,11 @@ var deps = struct {
 	enroll      func(ctx context.Context, endpoint, code, hostName, version string) (client.Enrollment, error)
 	lookupIDs   func(name string) (uid, gid int, err error)
 }{
-	paths: paths{
-		Config:     "/etc/callisto-sec/config.toml",
-		Disabled:   "/etc/callisto-sec/disabled",
-		Credential: "/var/lib/callisto-sec/credential",
-		State:      "/var/lib/callisto-sec/state.json",
-	},
-	geteuid:  os.Geteuid,
-	getenv:   os.Getenv,
-	hostname: os.Hostname,
-	newFirewall: func() (nft.Firewall, error) {
-		fw, err := nft.New()
-		if err != nil {
-			return nil, err
-		}
-		return fw, nil
-	},
+	paths:       platformPaths(),
+	geteuid:     platformGeteuid,
+	getenv:      os.Getenv,
+	hostname:    os.Hostname,
+	newFirewall: platformFirewall,
 	newAPI: func(endpoint, credential, version string) (client.API, error) {
 		c, err := client.New(endpoint, credential, version)
 		if err != nil {
@@ -88,7 +79,7 @@ var deps = struct {
 		return c, nil
 	},
 	enroll:    client.Enroll,
-	lookupIDs: lookupIDs,
+	lookupIDs: platformLookupIDs,
 }
 
 func main() {
@@ -97,7 +88,7 @@ func main() {
 
 const usage = `usage: callisto-sec <command>
 
-  run        run the agent (systemd unit)
+  run        run the agent (systemd, launchd or Windows service)
   enroll     enroll this server: --code CSE-… or CALLISTO_SEC_ENROLL (root)
   status     show enrollment, emergency stop, active blocks and table
   disable    emergency stop: remove the table and refuse every order (root)
@@ -215,57 +206,6 @@ func writeCredential(path string, c credentialFile, uid, gid int) error {
 	return nil
 }
 
-// ownDir creates dir (0700) if needed and gives it to uid:gid without ever
-// following a link: it is opened with O_NOFOLLOW|O_DIRECTORY, checked to be
-// owned by root or by uid already, then changed through the descriptor
-// (fchown, fchmod). A symlink, a non-directory or a directory of any other
-// owner is refused.
-func ownDir(dir string, uid, gid int) error {
-	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
-		return err
-	}
-	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
-		return err
-	}
-	fd, err := syscall.Open(dir, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return fmt.Errorf("%s is not a plain directory: %w", dir, err)
-	}
-	f := os.NewFile(uintptr(fd), dir)
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || !info.IsDir() {
-		return fmt.Errorf("%s is not a plain directory", dir)
-	}
-	if owner := int(st.Uid); owner != 0 && owner != uid {
-		return fmt.Errorf("%s belongs to uid %d, neither root nor %s", dir, owner, ServiceUser)
-	}
-	if err := f.Chown(uid, gid); err != nil {
-		return err
-	}
-	return f.Chmod(0o700)
-}
-
-func lookupIDs(name string) (int, int, error) {
-	u, err := user.Lookup(name)
-	if err != nil {
-		return 0, 0, err
-	}
-	uid, err := strconv.Atoi(u.Uid)
-	if err != nil {
-		return 0, 0, err
-	}
-	gid, err := strconv.Atoi(u.Gid)
-	if err != nil {
-		return 0, 0, err
-	}
-	return uid, gid, nil
-}
-
 func removeIfPresent(path string) error {
 	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
@@ -274,20 +214,36 @@ func removeIfPresent(path string) error {
 }
 
 func cmdRun(stderr io.Writer) int {
-	logger := slog.New(slog.NewJSONHandler(stderr, nil)).With("version", version)
+	logger := slog.New(slog.NewJSONHandler(logOutput(stderr), nil)).With("version", version)
 	cfg, err := config.Load(deps.paths.Config)
 	if err != nil {
 		logger.Error("configuration refused", "error", err.Error())
 		return 1
 	}
-	cred, err := readCredential(deps.paths.Credential)
-	if err != nil {
-		logger.Error("not enrolled: run `callisto-sec enroll` first", "error_class", "credential")
-		return 1
-	}
+	cred, credErr := readCredential(deps.paths.Credential)
 	fw, err := deps.newFirewall()
 	if err != nil {
-		logger.Error("nftables unavailable", "error", err.Error())
+		logger.Error("firewall unavailable", "firewall", firewallName, "error", err.Error())
+		return 1
+	}
+	a := &agent.Agent{
+		FW:             fw,
+		StatePath:      deps.paths.State,
+		CredentialPath: deps.paths.Credential,
+		DisabledPath:   deps.paths.Disabled,
+		Cfg:            cfg,
+		Logger:         logger,
+		Sources:        denylist.DefaultSources(),
+	}
+	if credErr != nil {
+		// pf and WFP keep a revoked host's blocks until their signed end: a
+		// restart in the middle of that drain finds the state without the
+		// credential and resumes it.
+		if errors.Is(credErr, fs.ErrNotExist) && !fw.KernelExpiry() && fileExists(deps.paths.State) {
+			logger.Info("revoked host: holding the remaining blocks until their signed end")
+			return runService(func(ctx context.Context) int { return exitCode(logger, a.Drain(ctx)) })
+		}
+		logger.Error("not enrolled: run `callisto-sec enroll` first", "error_class", "credential")
 		return 1
 	}
 	api, err := deps.newAPI(cfg.Endpoint, cred.Credential, version)
@@ -295,22 +251,13 @@ func cmdRun(stderr io.Writer) int {
 		logger.Error("gateway client refused", "error_class", "client")
 		return 1
 	}
-	a := &agent.Agent{
-		API:            api,
-		FW:             fw,
-		StatePath:      deps.paths.State,
-		CredentialPath: deps.paths.Credential,
-		DisabledPath:   deps.paths.Disabled,
-		Cfg:            cfg,
-		HostID:         cred.HostID,
-		OrganizationID: cred.OrganizationID,
-		Logger:         logger,
-		Sources:        denylist.DefaultSources(),
-	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	logger.Info("agent started", "host_id", cred.HostID.String())
-	switch err := a.Run(ctx); {
+	a.API, a.HostID, a.OrganizationID = api, cred.HostID, cred.OrganizationID
+	logger.Info("agent started", "host_id", cred.HostID.String(), "firewall", firewallName)
+	return runService(func(ctx context.Context) int { return exitCode(logger, a.Run(ctx)) })
+}
+
+func exitCode(logger *slog.Logger, err error) int {
+	switch {
 	case errors.Is(err, agent.ErrExitRevoked):
 		return exitRevoked
 	case err != nil:
@@ -318,6 +265,11 @@ func cmdRun(stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 func cmdEnroll(args []string, stdout, stderr io.Writer) int {
@@ -454,7 +406,7 @@ func cmdStatus(stdout, stderr io.Writer) int {
 			}
 		}
 	}
-	fmt.Fprintf(stdout, "table: %s (inet %s)\n", table, nft.Table)
+	fmt.Fprintf(stdout, "table: %s (%s)\n", table, firewallName)
 	return 0
 }
 
@@ -478,7 +430,7 @@ func cmdDisable(stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "callisto-sec disable: flag written, but the table could not be removed: %v\n", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "disabled: table inet %s removed, every order will be refused\n", nft.Table)
+	fmt.Fprintf(stdout, "disabled: %s emptied, every order will be refused\n", firewallName)
 	return 0
 }
 
@@ -508,7 +460,7 @@ func cmdUninstall(stdout, stderr io.Writer) int {
 		err = fw.Delete()
 	}
 	if err != nil {
-		fmt.Fprintf(stderr, "callisto-sec uninstall: table inet %s could not be removed: %v\n", nft.Table, err)
+		fmt.Fprintf(stderr, "callisto-sec uninstall: %s could not be removed: %v\n", firewallName, err)
 		code = 1
 	}
 	if cred, err := readCredential(deps.paths.Credential); err == nil {
@@ -533,7 +485,7 @@ func cmdUninstall(stdout, stderr io.Writer) int {
 		code = 1
 	}
 	if code == 0 {
-		fmt.Fprintf(stdout, "uninstalled: table inet %s, credential and state removed\n", nft.Table)
+		fmt.Fprintf(stdout, "uninstalled: %s, credential and state removed\n", firewallName)
 	}
 	return code
 }

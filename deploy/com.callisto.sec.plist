@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  callisto-sec: the Callisto remote IP blocking agent (macOS LaunchDaemon).
+  It can only add or remove one IP address for a bounded time, on a command
+  signed by Callisto, in its own pf tables (anchor com.callisto.sec).
+  Runs as root: /dev/pf is root only. A revoked agent exits 0, every other
+  exit is restarted after 10 seconds.
+  https://github.com/papacandco/callisto-sec
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.callisto.sec</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/callisto-sec</string>
+		<string>run</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>StandardErrorPath</key>
+	<string>/var/log/callisto-sec.log</string>
+	<key>StandardOutPath</key>
+	<string>/var/log/callisto-sec.log</string>
+	<key>Umask</key>
+	<integer>63</integer>
+</dict>
+</plist>

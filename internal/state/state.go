@@ -138,12 +138,7 @@ func (s State) SaveOwned(path string, uid, gid int) error {
 		return err
 	}
 	done = true
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
+	return syncDir(dir)
 }
 
 // Prune drops the blocks whose time is over and the Seen entries whose
