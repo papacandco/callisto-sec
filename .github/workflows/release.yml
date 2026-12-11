@@ -1,11 +1,12 @@
 name: release
 
 # Publishes vX.Y.Z from a SIGNED annotated tag on a commit of main only:
-#   archives (linux amd64/arm64), checksums.txt, its keyless cosign signature
-#   (checksums.txt.sig + checksums.txt.pem), SBOMs, a build provenance
-#   attestation, and an install.sh carrying the version and the archives'
-#   SHA-256. The SHA-256 of install.sh goes into the release notes; callisto-app
-#   pins it (App\Services\Security\CallistoSecRelease).
+#   archives (linux/darwin tar.gz, windows zip, amd64/arm64), checksums.txt,
+#   its keyless cosign signature (checksums.txt.sig + checksums.txt.pem),
+#   SBOMs, a build provenance attestation, an install.sh (Linux, macOS) and an
+#   install.ps1 (Windows) carrying the version and the archives' SHA-256. The
+#   SHA-256 of both installers goes into the release notes; callisto-app pins
+#   them (App\Services\Security\Response\CallistoSecRelease).
 #
 # Every action is pinned by full commit SHA (tag in the comment) and
 # goreleaser by exact version: this job can mint an OIDC token and publish.
@@ -94,20 +95,39 @@ jobs:
       - name: no test key in the released binaries
         run: |
           found=0
-          for b in dist/*/callisto-sec; do
+          n=0
+          for b in dist/*/callisto-sec dist/*/callisto-sec.exe; do
+            [ -f "$b" ] || continue
+            n=$((n + 1))
             if grep -a -q -e 'csk-test-1' -e 'A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=' "$b"; then echo "$b contains the test key"; found=1; fi
           done
+          # linux, darwin and windows, amd64 and arm64.
+          [ "$n" -eq 6 ] || { echo "expected 6 binaries, found $n"; exit 1; }
           [ "$found" -eq 0 ]
 
-      - name: write the version and the SHA-256 into install.sh
+      - name: write the version and the SHA-256 into install.sh and install.ps1
         run: |
           v="${GITHUB_REF_NAME#v}"
-          a=$(sha256sum "dist/callisto-sec_${v}_linux_amd64.tar.gz" | cut -d' ' -f1)
-          r=$(sha256sum "dist/callisto-sec_${v}_linux_arm64.tar.gz" | cut -d' ' -f1)
+          sum() { sha256sum "dist/callisto-sec_${v}_$1" | cut -d' ' -f1; }
+          la=$(sum linux_amd64.tar.gz)
+          lr=$(sum linux_arm64.tar.gz)
+          da=$(sum darwin_amd64.tar.gz)
+          dr=$(sum darwin_arm64.tar.gz)
+          wa=$(sum windows_amd64.zip)
+          wr=$(sum windows_arm64.zip)
           mkdir -p out
-          sed -e "s/__VERSION__/${v}/" -e "s/__SHA256_AMD64__/${a}/" -e "s/__SHA256_ARM64__/${r}/" install.sh > out/install.sh
-          if grep -q '__VERSION__\|__SHA256_AMD64__\|__SHA256_ARM64__' out/install.sh; then echo "placeholder left"; exit 1; fi
+          sed -e "s/__VERSION__/${v}/" \
+              -e "s/__SHA256_AMD64__/${la}/" -e "s/__SHA256_ARM64__/${lr}/" \
+              -e "s/__SHA256_DARWIN_AMD64__/${da}/" -e "s/__SHA256_DARWIN_ARM64__/${dr}/" \
+              install.sh > out/install.sh
+          sed -e "s/__VERSION__/${v}/" \
+              -e "s/__SHA256_WINDOWS_AMD64__/${wa}/" -e "s/__SHA256_WINDOWS_ARM64__/${wr}/" \
+              install.ps1 > out/install.ps1
+          for f in out/install.sh out/install.ps1; do
+            if grep -q '__[A-Z0-9_]*__' "$f"; then echo "placeholder left in $f"; exit 1; fi
+          done
           sha256sum out/install.sh | cut -d' ' -f1 > out/install.sh.sha256
+          sha256sum out/install.ps1 | cut -d' ' -f1 > out/install.ps1.sha256
 
       - name: sign checksums.txt (keyless)
         run: |
@@ -120,24 +140,47 @@ jobs:
         with:
           subject-path: |
             dist/*.tar.gz
+            dist/*.zip
             out/install.sh
+            out/install.ps1
 
-      - name: attach install.sh and the signature, then publish
+      - name: attach the installers and the signature, then publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release upload "${GITHUB_REF_NAME}" out/install.sh dist/checksums.txt.sig dist/checksums.txt.pem --clobber
+          gh release upload "${GITHUB_REF_NAME}" out/install.sh out/install.ps1 dist/checksums.txt.sig dist/checksums.txt.pem --clobber
           sum=$(cat out/install.sh.sha256)
+          ps1=$(cat out/install.ps1.sha256)
+          base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}"
           gh release view "${GITHUB_REF_NAME}" --json body --jq .body > out/notes.md
           {
             echo
             echo "## Install"
             echo
+            echo "Linux (systemd):"
+            echo
             echo '```'
-            echo "curl -fsSLO https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/install.sh"
+            echo "curl -fsSLO ${base}/install.sh"
             echo "echo \"${sum}  install.sh\" | sha256sum -c - && sudo sh install.sh --enroll CSE-..."
             echo '```'
             echo
+            echo "macOS 12 or later:"
+            echo
+            echo '```'
+            echo "curl -fsSLO ${base}/install.sh"
+            echo "echo \"${sum}  install.sh\" | shasum -a 256 -c - && sudo sh install.sh --enroll CSE-..."
+            echo '```'
+            echo
+            echo "Windows 10 / Server 2016 or later (PowerShell as administrator):"
+            echo
+            echo '```'
+            echo "Invoke-WebRequest -UseBasicParsing ${base}/install.ps1 -OutFile install.ps1"
+            echo "if ((Get-FileHash install.ps1 -Algorithm SHA256).Hash -ne '${ps1}') { throw 'bad checksum' }"
+            echo "powershell -ExecutionPolicy Bypass -File .\\install.ps1 -Enroll CSE-..."
+            echo '```'
+            echo
             echo "SHA-256 of install.sh: \`${sum}\`"
+            echo
+            echo "SHA-256 of install.ps1: \`${ps1}\`"
           } >> out/notes.md
           gh release edit "${GITHUB_REF_NAME}" --notes-file out/notes.md --draft=false

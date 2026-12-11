@@ -1,0 +1,109 @@
+name: fwint
+
+# pf (macOS) and WFP (Windows) integration tests. They enable pf, load the
+# agent's anchor and write its tables, or add and delete WFP objects, so they
+# run only on disposable GitHub runners (macOS runners have passwordless
+# sudo, Windows runners are administrators), never on a workstation. The
+# tests refuse to run without CALLISTO_SEC_FWINT=1.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions: {}
+
+env:
+  GOTOOLCHAIN: local
+  CGO_ENABLED: "0"
+  GOFLAGS: -mod=readonly
+
+jobs:
+  pf:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-15]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+
+      - name: unit tests on macOS
+        run: |
+          go vet ./...
+          go test ./...
+          go test -tags devkeys ./...
+
+      - name: the installer's files parse
+        run: |
+          sh -n install.sh
+          plutil -lint deploy/com.callisto.sec.plist
+          sudo pfctl -n -f deploy/com.callisto.sec.pf
+
+      - name: build the test binary as the runner user
+        run: go test -c -tags pfint -o pf.test ./internal/pf/
+
+      - name: load the anchor as install.sh does, alias 127.0.0.2 on lo0
+        run: |
+          sudo install -d -m 0755 /etc/pf.anchors
+          sudo install -m 0644 deploy/com.callisto.sec.pf /etc/pf.anchors/com.callisto.sec
+          { cat /etc/pf.conf; printf 'anchor "com.callisto.sec"\nload anchor "com.callisto.sec" from "/etc/pf.anchors/com.callisto.sec"\n'; } > pf.conf
+          sudo pfctl -n -f pf.conf
+          sudo pfctl -q -f pf.conf
+          sudo pfctl -a com.callisto.sec -s rules
+          sudo ifconfig lo0 alias 127.0.0.2 up
+
+      - name: run
+        run: sudo CALLISTO_SEC_FWINT=1 ./pf.test -test.v
+
+  wfp:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+
+      - name: install.ps1 parses (Windows PowerShell 5.1)
+        shell: powershell
+        run: |
+          $tokens = $null; $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path install.ps1).Path, [ref]$tokens, [ref]$errors)
+          if ($errors) { $errors | Format-List; exit 1 }
+
+      - name: install.ps1 parses (PowerShell 7)
+        shell: pwsh
+        run: |
+          $tokens = $null; $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path install.ps1).Path, [ref]$tokens, [ref]$errors)
+          if ($errors) { $errors | Format-List; exit 1 }
+
+      - name: unit tests on Windows
+        shell: pwsh
+        run: |
+          go vet ./...
+          go test ./...
+          go test -tags devkeys ./...
+
+      - name: WFP integration (the runner is an administrator)
+        shell: pwsh
+        run: |
+          $env:CALLISTO_SEC_FWINT = '1'
+          go test -tags wfpint -v ./internal/wfp/

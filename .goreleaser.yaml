@@ -14,6 +14,8 @@ builds:
       - GOTOOLCHAIN=local
     goos:
       - linux
+      - darwin
+      - windows
     goarch:
       - amd64
       - arm64
@@ -28,12 +30,19 @@ archives:
     formats:
       - tar.gz
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    # install.ps1 expects a zip (Expand-Archive), install.sh a tar.gz.
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
     files:
       - LICENSE
       - README.md
       - SECURITY.md
       - docs/how-it-works.md
       - deploy/callisto-sec.service
+      - deploy/com.callisto.sec.plist
+      - deploy/com.callisto.sec.pf
 
 checksum:
   name_template: checksums.txt

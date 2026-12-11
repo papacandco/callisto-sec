@@ -82,6 +82,17 @@ func TestReleaseBuildsOnlyReviewedMain(t *testing.T) {
 // TestCosignIdentityIsTheReleaseWorkflow: any other workflow or ref of the
 // repository must not be able to produce an accepted signature.
 func TestCosignIdentityIsTheReleaseWorkflow(t *testing.T) {
+	ps1, err := os.ReadFile("../install.ps1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// install.ps1 passes $Identity to cosign; it must be the release identity.
+	if m := regexp.MustCompile(`(?m)^\$Identity = '([^']*)'\r?$`).FindSubmatch(ps1); m == nil || string(m[1]) != ReleaseIdentity {
+		t.Errorf("install.ps1: $Identity must be %q", ReleaseIdentity)
+	}
+	if !strings.Contains(string(ps1), "--certificate-identity-regexp $Identity") {
+		t.Error("install.ps1: cosign must verify against $Identity")
+	}
 	re := regexp.MustCompile(`--certificate-identity-regexp\s+'([^']*)'`)
 	for _, f := range []string{"../install.sh", "../README.md", "../SECURITY.md"} {
 		raw, err := os.ReadFile(f)
@@ -111,5 +122,42 @@ func TestCosignIdentityIsTheReleaseWorkflow(t *testing.T) {
 	}
 	if !id.MatchString("https://github.com/papacandco/callisto-sec/.github/workflows/release.yml@refs/tags/v1.2.3") {
 		t.Error("identity refuses the release workflow")
+	}
+}
+
+// TestReleaseFillsEveryInstallerPlaceholder: a placeholder the release does
+// not substitute ships an installer that cannot verify its archive.
+func TestReleaseFillsEveryInstallerPlaceholder(t *testing.T) {
+	body := workflows(t)["release.yml"]
+	placeholder := regexp.MustCompile(`__[A-Z0-9_]+__`)
+	for _, f := range []string{"install.sh", "install.ps1"} {
+		raw, err := os.ReadFile(filepath.Join("..", f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := placeholder.FindAllString(string(raw), -1)
+		if len(found) == 0 {
+			t.Errorf("%s: no placeholder found", f)
+		}
+		for _, p := range found {
+			if !strings.Contains(body, "s/"+p+"/") {
+				t.Errorf("%s: release.yml never substitutes %s", f, p)
+			}
+		}
+		if !strings.Contains(body, " "+f+" > out/"+f) {
+			t.Errorf("release.yml must write out/%s from %s", f, f)
+		}
+	}
+	for _, archive := range []string{
+		"linux_amd64.tar.gz", "linux_arm64.tar.gz",
+		"darwin_amd64.tar.gz", "darwin_arm64.tar.gz",
+		"windows_amd64.zip", "windows_arm64.zip",
+	} {
+		if !strings.Contains(body, "sum "+archive) {
+			t.Errorf("release.yml never hashes the %s archive", archive)
+		}
+	}
+	if !strings.Contains(body, "out/install.ps1 dist/checksums.txt.sig") {
+		t.Error("release.yml must upload install.ps1")
 	}
 }
