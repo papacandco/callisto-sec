@@ -1,6 +1,6 @@
 # Development
 
-Go 1.26.11 (the `go` line of go.mod, which every workflow reads), no cgo.
+Go 1.26.12 (the `go` line of go.mod, which every workflow reads), no cgo.
 
 ```sh
 make build        # static binaries in dist/
