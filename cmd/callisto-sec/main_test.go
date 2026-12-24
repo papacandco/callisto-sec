@@ -343,6 +343,44 @@ func TestEnrollOnAnEnrolledMachineStartsFromScratch(t *testing.T) {
 	}
 }
 
+// A refused enrollment on an enrolled machine changes nothing: the code is
+// checked by Callisto before the previous table and state go. An old or
+// mistyped code in a re-run install line must never lift the blocks in place.
+func TestRefusedEnrollmentKeepsTheCurrentOne(t *testing.T) {
+	for name, refusal := range map[string]error{
+		"invalid code":    client.ErrInvalidCode,
+		"unreachable":     client.ErrUnavailable,
+		"no organization": client.ErrNoOrganization,
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := setup(t)
+			old := uuid.MustParse("33333333-3333-4333-8333-333333333333")
+			e.enrolled(t, old)
+			credBefore, err := os.ReadFile(deps.paths.Credential)
+			if err != nil {
+				t.Fatal(err)
+			}
+			deps.enroll = func(context.Context, string, string, string, string) (client.Enrollment, error) {
+				return client.Enrollment{}, refusal
+			}
+			code, out := e.run("enroll", "--code", testCode)
+			if code != 1 || strings.Contains(out, "previous enrollment found") {
+				t.Fatalf("exit %d: %s", code, out)
+			}
+			if e.fw.deletes != 0 {
+				t.Fatalf("table removed by a refused enrollment (%d)", e.fw.deletes)
+			}
+			st, err := state.Load(deps.paths.State)
+			if err != nil || st.HostID != old || len(st.Blocks) != 1 {
+				t.Fatalf("state lost: %+v %v", st, err)
+			}
+			if credAfter, _ := os.ReadFile(deps.paths.Credential); string(credAfter) != string(credBefore) {
+				t.Fatal("credential changed by a refused enrollment")
+			}
+		})
+	}
+}
+
 func TestStatusNeverPrintsTheCredential(t *testing.T) {
 	e := setup(t)
 	host := uuid.MustParse("33333333-3333-4333-8333-333333333333")

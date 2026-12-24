@@ -319,24 +319,9 @@ func cmdEnroll(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	// A machine already enrolled starts from scratch: the blocks of the old
-	// identity go, and the old host is revoked by the server on re-enrollment.
-	if _, err := os.Stat(deps.paths.Credential); err == nil {
-		fw, err := deps.newFirewall()
-		if err == nil {
-			err = fw.Delete()
-		}
-		if err != nil {
-			fmt.Fprintf(stderr, "callisto-sec enroll: cannot remove the previous table: %v\n", err)
-			return 1
-		}
-		if err := removeIfPresent(deps.paths.State); err != nil {
-			fmt.Fprintln(stderr, "callisto-sec enroll: cannot remove the previous state")
-			return 1
-		}
-		fmt.Fprintln(stdout, "previous enrollment found: its table and state were removed")
-	}
-
+	// Callisto checks the code first: a refused, used or expired code (an old
+	// install line run again) leaves the current enrollment and its blocks
+	// exactly as they were.
 	ctx, cancel := context.WithTimeout(context.Background(), client.Timeout)
 	defer cancel()
 	enr, err := deps.enroll(ctx, cfg.Endpoint, *code, hostName, version)
@@ -350,6 +335,25 @@ func cmdEnroll(args []string, stdout, stderr io.Writer) int {
 	case enr.OrganizationID == uuid.Nil:
 		fmt.Fprintf(stderr, "callisto-sec enroll: enrollment failed: %v\n", client.ErrNoOrganization)
 		return 1
+	}
+
+	// Only once the new identity is granted does a machine already enrolled
+	// start from scratch: the blocks of the old identity go (the server
+	// revoked the old host when it granted this one).
+	if _, err := os.Stat(deps.paths.Credential); err == nil {
+		fw, err := deps.newFirewall()
+		if err == nil {
+			err = fw.Delete()
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "callisto-sec enroll: cannot remove the previous table: %v (the code is now used: generate a new one in Callisto)\n", err)
+			return 1
+		}
+		if err := removeIfPresent(deps.paths.State); err != nil {
+			fmt.Fprintln(stderr, "callisto-sec enroll: cannot remove the previous state (the code is now used: generate a new one in Callisto)")
+			return 1
+		}
+		fmt.Fprintln(stdout, "previous enrollment found: its table and state were removed")
 	}
 
 	cred := credentialFile{HostID: enr.HostID, OrganizationID: enr.OrganizationID, Credential: enr.Credential}
